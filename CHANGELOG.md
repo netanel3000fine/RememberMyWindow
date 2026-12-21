@@ -2,6 +2,57 @@
 
 All notable changes to RememberMyWindows will be documented here.
 
+## [v16.0] — 2026-12-21
+
+### ✨ "Liquid Glass, Latest Capture Preview & 3-Phase Restores"
+
+#### 🫧 Visual Effects & Liquid Glass (macOS 26+)
+- **Visual Effects toggle** — Replaced "Minimal Visual Animations" with "Visual Effects" (Liquid Glass + full animations on; minimal motion off).
+- **Layered glass hierarchy** — Added `card`, `clearCard`, `nestedCard`, and `row` Liquid Glass styles with mounted row surfaces.
+- **Specular rim & lens sheen** — Added iOS 26-inspired diagonal catchlight rims and inner lens sheen across cards, pills, and controls.
+- **Glass across the app** — Applied Liquid Glass to sidebar sections, action strips, hero count badges, onboarding pills, and tour controls.
+- **Compact notch pill tweak** — Increased compact notch pill height slightly (`+26 pt` vs `+24 pt` over notch depth).
+
+#### 🍔 Menu Bar & Capture Previews
+- **Latest Capture Preview mode** — New inline layout preview mode in the menu bar alongside the default Capture List Hover list.
+- **Mode picker & preview card** — Added an interactive capture mode picker and live preview card in Settings.
+- **Show latest only option** — Added a toggle to show only the newest Auto Layout capture in the menu bar dropdown.
+- **Menu bar icon flash** — Optional brief tint flash on the status bar icon for new blue move or green launch captures.
+- **Expanded history ring** — Increased per-display Auto Layout ring capacity from 5 to 6 captures (~720 KB cap).
+- **Cross-display history** — Merged durable per-setup entries into `menuHistory()` with disabled rows and empty-state text for other setups.
+- **Display-key mismatch logging** — Added verbose debug logging when saved captures belong to a different display setup.
+
+#### 🎯 Auto Layout & Capture Accuracy
+- **New `unchanged` indicator** — Added a neutral `unchanged` state; orange `history` is now reserved for the oldest baseline row.
+- **Movement jitter sharpening** — Filters background jitter against cached frames when >3 apps shift (target 1 real app, max 3).
+- **Non-desktop Space queue** — Queues movement captures on non-desktop Spaces and flushes them on return to Desktop.
+- **Active-restore suppression** — Ignores auto-save captures while any restore engine is active or settling.
+- **Post-launch blue-move guard** — Suppresses same-window-count move rows right after launch auto-restore while keeping green additions.
+- **Hide internal markers** — Excludes internal `isDisplayConnection` markers from visible history and reconnect lists.
+- **Window identity hardening** — Guarded destroyed child AX elements lacking a `cgWindowID` from mis-matching tracked windows.
+- **Sharper full-screen glyphs** — Draws centered full-screen glyphs only when the window is not covered by other windows.
+- **Clearer suppression logs** — Raised Mission Control / Exposé / Show Desktop and shrink-guard timeout logs to moderate level.
+
+#### 🔄 Window Restore Engine
+- **3-phase full restore** — Restores desktop windows first, exits full-screen apps second, re-verifies Desktop, then enters full-screen third.
+- **Pre-phase Desktop switch** — Switches back to the Desktop Space before Phase 1 when a full restore starts in full-screen.
+- **Single-app phase order** — Restores non-full-screen windows before full-screen windows during single-app restores.
+- **Skip already full-screen apps** — Avoids unnecessary AX resolution and activation for apps already full-screen on their target display.
+- **Display-change abort guards** — Validates display restore tokens across every phase and skips superseded restores held for unlock.
+- **Space detection fixes** — Refined `isOnFullScreenSpace` and `layer0WindowIDs` checks across restore and capture paths.
+
+#### 🎨 UI, Hover & Polish
+- **Non-animated hover tracking** — Added `StableHoverRegionModifier` and transaction-less hover updates for steadier list/grid states.
+- **Refined card action strips** — Styled `WindowGridCard` action strips in interactive glass capsules with ultra-thin fallback.
+- **Update dialog ordering** — Dismisses the checking window before presenting up-to-date or error alerts.
+- **Debug Log Inspector** — Added `unchanged` badge rendering in `DebugLogWindow`.
+- **Preview & image assets** — Added `LatestCaptureMenuPreview.png` and root image assets.
+
+#### 🌍 Localization, Security & Packaging
+- **English & Hebrew strings** — Added translations for Visual Effects, Latest Capture Preview, menu bar flash, and display-setup states.
+- **Security policy** — Added `SECURITY.md` from `origin/main`.
+- **Version & build scripts** — Bumped `MARKETING_VERSION` to `16.0` and copied `LatestCaptureMenuPreview.png` in build and DMG scripts.
+
 ## [v15.9] — 2026-11-16
 
 ### 🛡️ "Display Disconnect Restore, Vorssaint Co-existence & Notch Glass"

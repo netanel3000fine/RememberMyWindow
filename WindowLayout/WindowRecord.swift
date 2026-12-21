@@ -486,6 +486,8 @@ struct LayoutStore: Codable {
     var usePollingMode: Bool = false
     /// When true, places background apps in the menu bar dropdown into a submenu
     var groupOtherAppsInSubmenu: Bool = true
+    /// When true, the menu bar dropdown shows only the newest Auto Layout capture.
+    var showOnlyLatestAutoCaptureInMenuBar: Bool = false
     /// When true, the selected quick key trigger (Fn Long-Press or Double-Tap Caps Lock) triggers a restore.
     var quickKeyRestoreEnabled: Bool = false
     /// Which key gesture triggers the quick restore.
@@ -588,6 +590,7 @@ struct LayoutStore: Codable {
         showCommandOverlayAnimation           = try c.decodeIfPresent(Bool.self, forKey: .showCommandOverlayAnimation)           ?? true
         usePollingMode                        = try c.decodeIfPresent(Bool.self, forKey: .usePollingMode)                        ?? false
         groupOtherAppsInSubmenu               = try c.decodeIfPresent(Bool.self, forKey: .groupOtherAppsInSubmenu)               ?? true
+        showOnlyLatestAutoCaptureInMenuBar    = try c.decodeIfPresent(Bool.self, forKey: .showOnlyLatestAutoCaptureInMenuBar)    ?? false
         quickKeyRestoreEnabled                = try c.decodeIfPresent(Bool.self,                   forKey: .quickKeyRestoreEnabled)   ?? false
         quickKeyTrigger                       = try c.decodeIfPresent(QuickKeyTrigger.self,        forKey: .quickKeyTrigger)          ?? .fnLongPress
         quickKeyHoldDuration                  = try c.decodeIfPresent(Double.self,                 forKey: .quickKeyHoldDuration)     ?? 1.0

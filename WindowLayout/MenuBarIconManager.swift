@@ -83,6 +83,7 @@ final class MenuBarIconManager: ObservableObject {
     private let kCustomActionSymbol   = "menuBarCustomActionSymbol"
     private let kCustomImagePath      = "menuBarCustomImagePath"
     private let kMatchThemeColor      = "menuBarMatchThemeColor"
+    private let kFlashOnAutoLayoutMoveOrLaunch = "menuBarFlashOnAutoLayoutMoveOrLaunch"
 
     // MARK: - Published Properties
     @Published var selectedPreset: MenuBarIconPreset {
@@ -120,6 +121,12 @@ final class MenuBarIconManager: ObservableObject {
         }
     }
 
+    @Published var flashOnAutoLayoutMoveOrLaunch: Bool {
+        didSet {
+            UserDefaults.standard.set(flashOnAutoLayoutMoveOrLaunch, forKey: kFlashOnAutoLayoutMoveOrLaunch)
+        }
+    }
+
     @Published private(set) var isActionActive: Bool = false
 
     private var actionWorkItem: DispatchWorkItem?
@@ -134,6 +141,7 @@ final class MenuBarIconManager: ObservableObject {
         self.customActionSymbol  = UserDefaults.standard.string(forKey: kCustomActionSymbol) ?? "macwindow.badge.plus"
         self.customImagePath     = UserDefaults.standard.string(forKey: kCustomImagePath) ?? ""
         self.matchThemeColor     = UserDefaults.standard.bool(forKey: kMatchThemeColor)
+        self.flashOnAutoLayoutMoveOrLaunch = UserDefaults.standard.bool(forKey: kFlashOnAutoLayoutMoveOrLaunch)
 
         // Observe theme changes to refresh icon color if matchThemeColor is true
         NotificationCenter.default.addObserver(

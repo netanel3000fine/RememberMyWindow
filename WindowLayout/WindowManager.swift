@@ -33,9 +33,20 @@ struct DisplayConnectionRestoreContext: Sendable {
     let showHelloPill: Bool
 }
 
+private struct DisplayRestoreToken: Sendable, Equatable {
+    let screenKey: String
+    let generation: Int
+}
+
 private struct DisplayConnectionRestoreRequest {
     let title: String
     let sendsSystemNotification: Bool
+    let token: DisplayRestoreToken
+}
+
+private struct PendingDisplayRestore {
+    let token: DisplayRestoreToken
+    let title: String?
 }
 
 private enum AutoLayoutWindowKey: Hashable {
@@ -227,8 +238,7 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
     /// placed all seven in about four seconds, with no error. Across eight
     /// restores, the unlocked ones logged no AX errors and the locked or
     /// lock-spanning ones logged seven and eleven. See `restoreHeldForUnlock()`.
-    private var displayRestoreHeldForUnlock = false
-    private var pendingDisplayConnectionTitle: String?
+    private var pendingDisplayRestore: PendingDisplayRestore?
 
     /// What a restore held back for one app because it was not displayed.
     struct HeldUntilShown {
@@ -339,13 +349,35 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
         // Re-capture the settled window positions right before committing a blue (moved) row so
         // that the thumbnail always reflects where windows ended up, not where they were at first
         // detection. By commit time the 3-second settle has elapsed and the AX tree is stable.
+        autoSaveStore?.isRestoreActive = { [weak self] in
+            self?.isAnyRestoreEngineActive ?? false
+        }
+        autoSaveStore?.shouldSuppressBlueMoveCapture = { [weak self] in
+            guard let self else { return false }
+            return self.pendingAppLaunchRestores > 0 || Date() < self.appLaunchRestoreBlueSuppressionUntil
+        }
         autoSaveStore?.onWillCommitMovement = { [weak self] screenKey in
-            guard let self else { return nil }
+            guard let self else { return .useOriginal }
+            if self.isAnyRestoreEngineActive {
+                self.hasPendingMovementWaitingForDesktop = false
+                self.pendingMovementScreenKey = nil
+                return .discard
+            }
+            // Scan only if the focused space is desktop, as usual; otherwise wait in the queue
+            guard !self.isFocusedOnNonDesktopSpace && WindowSpaces.isCurrentSpaceDesktop() else {
+                self.hasPendingMovementWaitingForDesktop = true
+                self.pendingMovementScreenKey = screenKey
+                self.log("Window movement settle occurred while on non-desktop space — queued until return to desktop", level: .moderate, type: .autoSave)
+                return .waitInQueue
+            }
             let fp = self.currentFingerprint
-            guard fp.key == screenKey else { return nil }
+            guard fp.key == screenKey else { return .discard }
             let fresh = self.captureAllWindows(for: fp, silent: true)
-            guard !fresh.isEmpty else { return nil }
-            return self.holdingHeldWindows(fresh, screenKey: screenKey)
+            guard !self.isAnyRestoreEngineActive else { return .discard }
+            guard !fresh.isEmpty else { return .useOriginal }
+            let held = self.holdingHeldWindows(fresh, screenKey: screenKey)
+            let sharpened = self.sharpenMovementRecordsAgainstCache(held, screenKey: screenKey)
+            return .refreshed(sharpened)
         }
 
         // Forward autoSaveStore mutations to WindowManager so SwiftUI views (capture lists, hero cards,
@@ -471,23 +503,37 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
     /// Windows that belong to no Space are leftovers and are ignored. False
     /// whenever the answer is not known (`WindowSpaces` unavailable, no current
     /// Space, no windows), which keeps the caller's behaviour as it was.
+    private nonisolated static func layer0WindowIDs(for pid: pid_t, options: CGWindowListOption) -> [CGWindowID] {
+        let info = (CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]]) ?? []
+        return info.compactMap { entry in
+            guard (entry[kCGWindowOwnerPID as String] as? pid_t) == pid,
+                  (entry[kCGWindowLayer as String] as? Int) == 0 else { return nil }
+            return (entry[kCGWindowNumber as String] as? CGWindowID)
+                ?? (entry[kCGWindowNumber as String] as? Int).map { CGWindowID($0) }
+        }
+    }
+
     nonisolated static func isParkedOnAnotherSpace(pid: pid_t) -> Bool {
         guard WindowSpaces.isAvailable else { return false }
         let current = WindowSpaces.currentSpaces()
         guard !current.isEmpty else { return false }
-        func windowIDs(_ options: CGWindowListOption) -> [CGWindowID] {
-            let info = (CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]]) ?? []
-            return info.compactMap { entry in
-                guard (entry[kCGWindowOwnerPID as String] as? pid_t) == pid,
-                      (entry[kCGWindowLayer as String] as? Int) == 0 else { return nil }
-                return (entry[kCGWindowNumber as String] as? CGWindowID)
-                    ?? (entry[kCGWindowNumber as String] as? Int).map { CGWindowID($0) }
-            }
+        guard layer0WindowIDs(for: pid, options: [.optionOnScreenOnly, .excludeDesktopElements]).isEmpty else {
+            return false
         }
-        guard windowIDs([.optionOnScreenOnly, .excludeDesktopElements]).isEmpty else { return false }
-        return windowIDs([.optionAll, .excludeDesktopElements]).contains { id in
+        return layer0WindowIDs(for: pid, options: [.optionAll, .excludeDesktopElements]).contains { id in
             let spaces = WindowSpaces.spaces(of: id)
             return !spaces.isEmpty && Set(spaces).isDisjoint(with: current)
+        }
+    }
+
+    /// Returns true when the process owns a real window residing on a macOS native
+    /// full-screen Space (Space type 2 or 4).
+    nonisolated static func isOnFullScreenSpace(pid: pid_t) -> Bool {
+        guard WindowSpaces.isAvailable,
+              let fullScreenIDs = WindowSpaces.fullScreenSpaceIDs(),
+              !fullScreenIDs.isEmpty else { return false }
+        return layer0WindowIDs(for: pid, options: [.optionAll, .excludeDesktopElements]).contains { id in
+            WindowSpaces.spaces(of: id).contains(where: fullScreenIDs.contains)
         }
     }
 
@@ -987,6 +1033,7 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
         }
 
         didPerformLaunchRestore = true
+        autoSaveStore?.discardPendingMovement(reason: "launch full restore scheduled")
         log("Live layout server ready. Scheduling launch full restore after settling delay...", level: .necessary, type: .restore)
 
         // Held from the moment the restore is scheduled, not from the moment it
@@ -1032,8 +1079,14 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
         animated: Bool? = nil,
         triggerSubtitle: String? = nil,
         automatic: Bool,
-        displayConnectionRequest: DisplayConnectionRestoreRequest?
+        displayConnectionRequest: DisplayConnectionRestoreRequest?,
+        displayRestoreToken: DisplayRestoreToken? = nil
     ) {
+        if let displayRestoreToken,
+           !validateDisplayRestore(displayRestoreToken, stage: "layout selection") {
+            return
+        }
+
         if automatic || store.autoSaveEnabled {
             // Ask the one place that knows how to choose. Reading
             // autoLayoutSnapshot directly here is what made a reconnected
@@ -1049,6 +1102,17 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
                 deliverDisplayConnectionNotification(displayConnectionRequest, showHelloPill: false)
                 return
             }
+            if let displayRestoreToken {
+                guard source.snapshot.screenKey == displayRestoreToken.screenKey,
+                      validateDisplayRestore(displayRestoreToken, stage: "selected layout") else {
+                    log(
+                        "Skipping display restore: selected layout key \(source.snapshot.screenKey) does not match expected key \(displayRestoreToken.screenKey)",
+                        level: .moderate,
+                        type: .restore
+                    )
+                    return
+                }
+            }
             let displayConnection = prepareDisplayConnectionRestore(
                 displayConnectionRequest,
                 layoutID: source.snapshot.id.uuidString
@@ -1061,7 +1125,8 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
                     animated: animated ?? store.restoreAnimated,
                     skipCommandSend: source.isAuto || store.autoSaveEnabled,
                     triggerSubtitle: triggerSubtitle,
-                    displayConnection: displayConnection)
+                    displayConnection: displayConnection,
+                    displayRestoreToken: displayRestoreToken)
             return
         }
         let fp = ScreenFingerprint.current()
@@ -1080,6 +1145,17 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
             deliverDisplayConnectionNotification(displayConnectionRequest, showHelloPill: false)
             return
         }
+        if let displayRestoreToken {
+            guard snapshot.screenKey == displayRestoreToken.screenKey,
+                  validateDisplayRestore(displayRestoreToken, stage: "selected saved session") else {
+                log(
+                    "Skipping display restore: selected layout key \(snapshot.screenKey) does not match expected key \(displayRestoreToken.screenKey)",
+                    level: .moderate,
+                    type: .restore
+                )
+                return
+            }
+        }
         let displayConnection = prepareDisplayConnectionRestore(
             displayConnectionRequest,
             layoutID: snapshot.id.uuidString
@@ -1089,7 +1165,8 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
             snapshot: snapshot,
             animated: anim,
             triggerSubtitle: triggerSubtitle,
-            displayConnection: displayConnection
+            displayConnection: displayConnection,
+            displayRestoreToken: displayRestoreToken
         )
     }
 
@@ -1098,6 +1175,7 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
         layoutID: String
     ) -> DisplayConnectionRestoreContext? {
         guard let request else { return nil }
+        guard validateDisplayRestore(request.token, stage: "connection notification") else { return nil }
         let showHelloPill = shouldShowHelloPillForDisplayConnectionRestore(layoutID: layoutID)
         deliverDisplayConnectionNotification(request, showHelloPill: showHelloPill)
         return DisplayConnectionRestoreContext(title: request.title, showHelloPill: showHelloPill)
@@ -1502,11 +1580,22 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
     @objc private func appLaunched(_ note: Notification) {
         guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
         let targetID = app.bundleIdentifier ?? app.localizedName
+        let expectsLaunchAutoRestore = (store.autoSaveEnabled || store.autoRestoreOnAppOpen)
+            && (targetID.flatMap { automaticRestoreSnapshot(forAppLaunch: $0) } != nil)
+        if expectsLaunchAutoRestore {
+            pendingAppLaunchRestores += 1
+            autoSaveStore?.discardPendingMovement(reason: "app launch auto-restore scheduled")
+        }
 
         // Configurable delay so the app's windows appear
         let delay = store.singleAppRestoreDelay
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self = self else { return }
+            defer {
+                if expectsLaunchAutoRestore {
+                    self.pendingAppLaunchRestores = max(0, self.pendingAppLaunchRestores - 1)
+                }
+            }
             self.observeApp(app)
 
             let canAutoRestore = (self.store.autoSaveEnabled || self.store.autoRestoreOnAppOpen) &&
@@ -1540,10 +1629,11 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
                                  showNotification: true,
                                  skipCommandSend: source.isAuto,
                                  completion: { [weak self] in
-                                     // After restore settles, flush so the restored position
-                                     // gets recorded. AutoSaveStore's settle-window will
-                                     // merge this with any launch-position capture within 10s.
-                                     self?.scheduleAXEventFlush(delay: 200_000_000, urgent: true)
+                                     // Keep same-window-count blue move captures suppressed while
+                                     // the launched window finishes settling, while still letting
+                                     // genuine added-window green captures land cleanly.
+                                     self?.appLaunchRestoreBlueSuppressionUntil = Date().addingTimeInterval(2.5)
+                                     self?.scheduleAXEventFlush(delay: 800_000_000, urgent: true)
                                  })
                 }
             }
@@ -1613,6 +1703,17 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
                     self.cachedAXWindowsByPID.removeAll()
                     self.lastCGWindowsByPID.removeAll()
                     self.pendingCacheWipe = false
+                }
+
+                if self.hasPendingMovementWaitingForDesktop {
+                    self.hasPendingMovementWaitingForDesktop = false
+                    self.pendingMovementScreenKey = nil
+                    if self.isAnyRestoreEngineActive {
+                        self.autoSaveStore?.discardPendingMovement(reason: "restore active on desktop return")
+                    } else {
+                        self.log("Returned to desktop space — flushing queued window movement capture", level: .moderate, type: .autoSave)
+                        self.autoSaveStore?.flushQueuedMovementFromDesktopReturn()
+                    }
                 }
 
                 self.flushPendingSaves()
@@ -1805,7 +1906,7 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
                 trackedAutoLayoutWindows.removeValue(forKey: key)
             }
             log("Auto Layout default for \(bundleID) set from a closed window observed by polling",
-                level: .moderate, type: .autoSave)
+                level: .verbose, type: .autoSave)
         }
     }
 
@@ -1824,7 +1925,7 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
                                                          screenKey: candidate.record.screenKey,
                                                          readableScreenKey: ScreenFingerprint.from(key: candidate.record.screenKey).readableName)
             log("Auto Layout default for \(bundleID) set from its oldest still-open window",
-                level: .moderate, type: .autoSave)
+                level: .verbose, type: .autoSave)
         }
 
         let trackedKeysToRemove = trackedAutoLayoutWindows.compactMap { pair -> AutoLayoutWindowKey? in
@@ -1885,7 +1986,7 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
         let bundleID = processApp?.bundleIdentifier
             ?? processApp?.localizedName
             ?? trackedMatch?.record.windowID.appBundleID
-        if let processID, let cgWindowID,
+        if processID != nil, let cgWindowID,
            let app = processApp,
            let bundleID = app.bundleIdentifier ?? app.localizedName {
             pendingAutoLayoutOpeningOrders.removeValue(
@@ -1959,6 +2060,12 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
             }) else { continue }
             if let trackedProcessID = tracked.processID,
                trackedProcessID != liveApp.processIdentifier { continue }
+            if let trackedWindowID = tracked.record.cgWindowID,
+               Self.layer0WindowIDs(for: liveApp.processIdentifier, options: [.optionAll, .excludeDesktopElements]).contains(trackedWindowID) {
+                // A destroyed child AX element (e.g. popover, tooltip, sheet) can lack a cgWindowID
+                // and fall back to matching a single tracked window that is still open.
+                continue
+            }
             let bundleID = liveApp.bundleIdentifier ?? liveApp.localizedName ?? tracked.record.windowID.appBundleID
 
             autoSaveStore?.rememberClosedWindowAsDefault(tracked.record,
@@ -1966,7 +2073,7 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
                                                          readableScreenKey: ScreenFingerprint.from(key: tracked.record.screenKey).readableName)
             trackedAutoLayoutWindows.removeValue(forKey: key)
             log("Auto Layout default for \(bundleID) set from its last individually closed window",
-                level: .moderate, type: .autoSave)
+                level: .verbose, type: .autoSave)
         }
 
         scheduleWindowDestructionResolution()
@@ -2455,18 +2562,15 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
         // windows are still settling, and for the length of any restore, so the
         // arrangement a restore is about to replace does not become the
         // arrangement it restores to.
-        if store.autoSaveEnabled && !isHandlingDisplayChange && !isHandlingSpaceChange && !isHandlingScreenUnlock && !isScreenLocked && !isFocusedOnNonDesktopSpace && WindowSpaces.isCurrentSpaceDesktop() && !isSettlingContestedWindows
-            && !isSettlingRestoredLayout
-            && !isRestoreInFlight {
-            if isOverviewActive {
-                log("Skipping auto-save — system overview active (Mission Control / Exposé / Show Desktop)", level: .verbose, type: .autoSave)
-            } else if coordinatedShrinkDetector.isActive {
-                log("Skipping auto-save — coordinated window shrink detected; waiting for the windows to return", level: .verbose, type: .autoSave)
-            } else {
-                autoSaveStore?.record(records: holdingHeldWindows(currentWindows, screenKey: fp.key),
-                                      screenKey: fp.key,
-                                      readableScreenKey: fp.readableName)
-            }
+        if !store.autoSaveEnabled {
+            lastAutoSaveSuppressionReason = nil
+        } else if let suppressionReason = currentAutoSaveSuppressionReason() {
+            logAutoSaveSuppressionIfNeeded(suppressionReason)
+        } else {
+            lastAutoSaveSuppressionReason = nil
+            autoSaveStore?.record(records: holdingHeldWindows(currentWindows, screenKey: fp.key),
+                                  screenKey: fp.key,
+                                  readableScreenKey: fp.readableName)
         }
     }
 
@@ -2519,6 +2623,74 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
             keep.id = live.id
             keep.zIndex = live.zIndex
             return keep
+        }
+    }
+
+    /// When a window movement capture detects more than 3 shifted apps, inspects the
+    /// authoritative cache (lastKnownWindows) for real movement vs minor jitter.
+    /// Reverts jitter on background apps so the capture attributes the real 1 app (up to max 3).
+    private func sharpenMovementRecordsAgainstCache(_ records: [WindowRecord], screenKey: String) -> [WindowRecord] {
+        guard !lastKnownWindows.isEmpty else { return records }
+
+        // Group candidate moved windows by bundleID
+        var deltaByBundle: [String: CGFloat] = [:]
+        let realMovementThreshold: CGFloat = 15.0
+
+        for record in records {
+            guard let cached = lastKnownWindows[record.windowID] else { continue }
+            let posDelta = abs(record.globalFrame.origin.x - cached.frame.origin.x) + abs(record.globalFrame.origin.y - cached.frame.origin.y)
+            let dimDelta = abs(record.globalFrame.width - cached.frame.width) + abs(record.globalFrame.height - cached.frame.height)
+            let totalDelta = posDelta + dimDelta
+            let bundleID = record.windowID.appBundleID
+
+            if totalDelta > 4 {
+                deltaByBundle[bundleID] = max(deltaByBundle[bundleID, default: 0], totalDelta)
+            }
+        }
+
+        // If at most 3 apps moved, no sharpening needed
+        guard deltaByBundle.count > 3 else { return records }
+
+        let frontmostID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        let sortedApps = deltaByBundle.sorted { lhs, rhs in
+            let lhsIsFront = (lhs.key == frontmostID)
+            let rhsIsFront = (rhs.key == frontmostID)
+            if lhsIsFront != rhsIsFront { return lhsIsFront }
+            return lhs.value > rhs.value
+        }
+
+        // Target: real 1 app; absolute maximum: 3 apps
+        let realMoved = sortedApps.filter { $0.value >= realMovementThreshold }
+        let allowedBundleIDs: Set<String>
+        if realMoved.count == 1 {
+            allowedBundleIDs = [realMoved[0].key]
+        } else if realMoved.count >= 2 {
+            if let first = realMoved.first,
+               first.value >= 40,
+               first.value >= realMoved[1].value * 2.5,
+               first.key == frontmostID {
+                allowedBundleIDs = [first.key]
+            } else {
+                allowedBundleIDs = Set(realMoved.prefix(3).map(\.key))
+            }
+        } else {
+            // If all below 15pt, pick the single highest delta app as the real 1 app
+            allowedBundleIDs = [sortedApps[0].key]
+        }
+
+        log("auto-save: sharpened movement capture from \(deltaByBundle.count) apps down to \(allowedBundleIDs.count) real app(s) [target 1, max 3]", level: .moderate, type: .autoSave)
+
+        // Revert jitter on background apps to their cached frames
+        return records.map { record in
+            if allowedBundleIDs.contains(record.windowID.appBundleID) {
+                return record
+            }
+            if let cached = lastKnownWindows[record.windowID] {
+                var reverted = record
+                reverted.globalFrame = cached.frame
+                return reverted
+            }
+            return record
         }
     }
 
@@ -2582,6 +2754,7 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
     @objc private func screenLockedReceived() {
         _isScreenLockedState = true
         isHandlingScreenUnlock = false
+        isOverviewActive = false
         screenUnlockCooldownTask?.cancel()
         screenUnlockCooldownTask = nil
         log("🔒 Screen is locked", level: .verbose, type: .system)
@@ -2590,6 +2763,7 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
     @objc private func sessionDidResignActive() {
         _isScreenLockedState = true
         isHandlingScreenUnlock = false
+        isOverviewActive = false
         screenUnlockCooldownTask?.cancel()
         screenUnlockCooldownTask = nil
     }
@@ -2597,6 +2771,7 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
     @objc private func screensDidSleep() {
         _isScreenLockedState = true
         isHandlingScreenUnlock = false
+        isOverviewActive = false
         screenUnlockCooldownTask?.cancel()
         screenUnlockCooldownTask = nil
     }
@@ -2632,10 +2807,12 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
     /// finish first, on the state rather than a clock, because two restores
     /// asserting the same frames is the fight this exists to avoid.
     private func restoreHeldForUnlock() {
+        guard let pendingRestore = pendingDisplayRestore else { return }
         if isHandlingDisplayChange || settlingDisplayFingerprint != nil {
             log("🔓 Mac unlocked — the displays are still changing; the layout restores when they settle", level: .moderate, type: .restore)
             return
         }
+        autoSaveStore?.discardPendingMovement(reason: "unlock restore pending")
         log("🔓 Mac unlocked — running the restore held back while the screen was locked", level: .moderate, type: .restore)
         Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: Self.unlockSettleNanoseconds)
@@ -2643,11 +2820,28 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
                 try? await Task.sleep(nanoseconds: Self.restoreInFlightPollNanoseconds)
             }
             guard let self, !self.isScreenLocked else { return }
-            let connectionRequest = self.pendingDisplayConnectionTitle.map {
-                DisplayConnectionRestoreRequest(title: $0, sendsSystemNotification: false)
+            guard self.pendingDisplayRestore?.token == pendingRestore.token else {
+                self.log("Skipping superseded display restore held for unlock", level: .moderate, type: .restore)
+                return
             }
-            self.pendingDisplayConnectionTitle = nil
-            self.restoreNow(automatic: true, displayConnectionRequest: connectionRequest)
+            guard self.validateDisplayRestore(pendingRestore.token, stage: "unlock") else {
+                self.pendingDisplayRestore = nil
+                return
+            }
+
+            let connectionRequest = pendingRestore.title.map {
+                DisplayConnectionRestoreRequest(
+                    title: $0,
+                    sendsSystemNotification: false,
+                    token: pendingRestore.token
+                )
+            }
+            self.pendingDisplayRestore = nil
+            self.restoreNow(
+                automatic: true,
+                displayConnectionRequest: connectionRequest,
+                displayRestoreToken: pendingRestore.token
+            )
         }
     }
 
@@ -2664,8 +2858,7 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
             }
         }
 
-        if displayRestoreHeldForUnlock {
-            displayRestoreHeldForUnlock = false
+        if pendingDisplayRestore != nil {
             // Nothing was restored behind the lock, so there is nothing for the
             // settlement below to settle.
             pendingUnlockAction = nil
@@ -2860,10 +3053,51 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
     /// on a non-desktop Space. Flushed the moment we return to the desktop.
     private var pendingCacheWipe = false
     private var pendingAppLaunchesOnOtherSpaces: Set<String> = []
+    private var hasPendingMovementWaitingForDesktop = false
+    private var pendingMovementScreenKey: String?
     private var spaceChangeCooldownTask: Task<Void, Never>?
     private var isSettlingRestoredLayout = false
     private var restoreSettlingTask: Task<Void, Never>?
     private var displayChangeGeneration = 0
+    private var pendingAppLaunchRestores = 0
+    private var appLaunchRestoreBlueSuppressionUntil: Date = .distantPast
+    private var lastAutoSaveSuppressionReason: String?
+    private var lastAutoSaveSuppressionLogAt: Date = .distantPast
+
+    private var isAnyRestoreEngineActive: Bool {
+        isRestoreInFlight
+            || isSettlingRestoredLayout
+            || isSettlingContestedWindows
+            || isHandlingDisplayChange
+            || isHandlingScreenUnlock
+            || pendingDisplayRestore != nil
+            || pendingAppLaunchRestores > 0
+    }
+
+    private func currentAutoSaveSuppressionReason() -> String? {
+        if isHandlingDisplayChange { return "display change in progress" }
+        if isHandlingSpaceChange { return "space change in progress" }
+        if isHandlingScreenUnlock { return "screen unlock settling" }
+        if isScreenLocked { return "screen locked" }
+        if isFocusedOnNonDesktopSpace || !WindowSpaces.isCurrentSpaceDesktop() { return "non-desktop space active" }
+        if isSettlingContestedWindows { return "settling contested windows" }
+        if isSettlingRestoredLayout { return "settling restored layout" }
+        if isRestoreInFlight { return "restore in flight" }
+        if pendingDisplayRestore != nil { return "display restore held for unlock" }
+        if pendingAppLaunchRestores > 0 { return "app launch restore pending" }
+        if isOverviewActive { return "system overview active (Mission Control / Exposé / Show Desktop)" }
+        if coordinatedShrinkDetector.isActive { return "coordinated window shrink detected" }
+        return nil
+    }
+
+    private func logAutoSaveSuppressionIfNeeded(_ reason: String, now: Date = Date()) {
+        let shouldLog = reason != lastAutoSaveSuppressionReason
+            || now.timeIntervalSince(lastAutoSaveSuppressionLogAt) >= 30
+        guard shouldLog else { return }
+        lastAutoSaveSuppressionReason = reason
+        lastAutoSaveSuppressionLogAt = now
+        log("Skipping auto-save — \(reason)", level: .moderate, type: .autoSave)
+    }
 
     /// True while contested windows are still being re-applied.
     ///
@@ -2995,16 +3229,32 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
     @objc private func overviewDidBegin() {
         guard !isOverviewActive else { return }
         isOverviewActive = true
-        log("System overview active (Mission Control / Exposé / Show Desktop) — suppressing auto-layout captures", level: .verbose, type: .autoSave)
+        log("System overview active (Mission Control / Exposé / Show Desktop) — suppressing auto-layout captures", level: .moderate, type: .autoSave)
     }
 
     @objc private func overviewDidEnd() {
         coordinatedShrinkDetector.noteOverviewEnded()
         guard isOverviewActive else { return }
         isOverviewActive = false
-        log("System overview ended", level: .verbose, type: .autoSave)
+        log("System overview ended", level: .moderate, type: .autoSave)
     }
 
+
+    private func validateDisplayRestore(_ token: DisplayRestoreToken, stage: String) -> Bool {
+        let liveScreenKey = ScreenFingerprint.current().key
+        let isCurrent = displayChangeGeneration == token.generation
+            && settlingDisplayFingerprint == nil
+            && currentFingerprint.key == token.screenKey
+            && liveScreenKey == token.screenKey
+        guard !isCurrent else { return true }
+
+        log(
+            "Skipping stale display restore at \(stage): expected key \(token.screenKey), active key \(currentFingerprint.key), live key \(liveScreenKey), generation \(token.generation)/\(displayChangeGeneration), settling=\(settlingDisplayFingerprint != nil).",
+            level: .moderate,
+            type: .restore
+        )
+        return false
+    }
 
     @objc private func screensChanged() {
         let newFP = ScreenFingerprint.current()
@@ -3020,11 +3270,23 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
         // left them, and a capture landing there overwrites the layout the
         // restore is about to apply.
         if settlingDisplayFingerprint == nil {
+            if isAnyRestoreEngineActive {
+                autoSaveStore?.discardPendingMovement(reason: "display change during active restore")
+            } else {
+                // Not deferred to the settle: flush the arrangement made before
+                // the display change began before raising `isHandlingDisplayChange`.
+                autoSaveStore?.flush()
+            }
             isHandlingDisplayChange = true
+            isOverviewActive = false
             invalidateCoordinatedShrinkBaseline()
             displayChangeGeneration += 1
-            // Not deferred to the settle: the arrangement being preserved is the
-            // one made before any of this started.
+            screenChangeTask?.cancel()
+            screenChangeTask = nil
+            if pendingDisplayRestore != nil {
+                log("Discarding the pending display restore because a new display change began", level: .moderate, type: .restore)
+                pendingDisplayRestore = nil
+            }
             autoSaveStore?.flush()
         }
 
@@ -3136,7 +3398,6 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
         }()
 
         // This is scoped to an added display or a disconnection reverting to built-in.
-        pendingDisplayConnectionTitle = nil
         let displayConnectionTitle: String? = {
             guard hasAnyAddedScreens else { return nil }
             let names = pendingConnectedNames.sorted()
@@ -3162,6 +3423,7 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
             willRestore = true
             screenChangeTask?.cancel()
             let generation = displayChangeGeneration
+            let restoreToken = DisplayRestoreToken(screenKey: newKey, generation: generation)
             screenChangeTask = Task { @MainActor [weak self] in
                 // Released by whichever task owns the current generation, so a
                 // superseded one cannot clear a newer one's hold. Installed
@@ -3176,14 +3438,17 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
                 // Wait 1.0 second for the display connection storm to settle
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 guard !Task.isCancelled, let self = self else { return }
+                guard self.validateDisplayRestore(restoreToken, stage: "before automatic restore") else { return }
 
                 // Hold the restore until unlock rather than run it behind the
                 // lock, where positions do not stick. See
-                // `displayRestoreHeldForUnlock`.
+                // `pendingDisplayRestore`.
                 if self.isScreenLocked {
                     self.log("🔒 Screen is locked — holding the restore until unlock; window positions set behind the lock do not stick", level: .necessary, type: .restore)
-                    self.displayRestoreHeldForUnlock = true
-                    self.pendingDisplayConnectionTitle = displayEventTitle
+                    self.pendingDisplayRestore = PendingDisplayRestore(
+                        token: restoreToken,
+                        title: displayEventTitle
+                    )
                     self.pendingConnectedNames.removeAll()
                     return
                 }
@@ -3196,8 +3461,10 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
                         automatic: true,
                         displayConnectionRequest: DisplayConnectionRestoreRequest(
                             title: displayEventTitle,
-                            sendsSystemNotification: true
-                        )
+                            sendsSystemNotification: true,
+                            token: restoreToken
+                        ),
+                        displayRestoreToken: restoreToken
                     )
                 } else {
                     if !self.store.welcomeNotchPillEnabled {
@@ -3207,7 +3474,11 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
                             subtitle: "Restoring layout..."
                         )
                     }
-                    self.restoreNow(automatic: true)
+                    self.restoreNow(
+                        automatic: true,
+                        displayConnectionRequest: nil,
+                        displayRestoreToken: restoreToken
+                    )
                 }
                 
                 // Clear the pending names
@@ -3217,7 +3488,8 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
                 // as the display event row. This sets the neat restored arrangement as its baseline so any
                 // subsequent user window move compares cleanly against it.
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled,
+                      self.validateDisplayRestore(restoreToken, stage: "before post-restore capture") else { return }
 
                 let settledWindows = self.captureAllWindows(for: newFP, silent: true)
                 let stableWindows = self.holdingHeldWindows(settledWindows, screenKey: newFP.key)
@@ -3236,6 +3508,7 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
             willRestore = true
             screenChangeTask?.cancel()
             let generation = displayChangeGeneration
+            let restoreToken = DisplayRestoreToken(screenKey: newKey, generation: generation)
             screenChangeTask = Task { @MainActor [weak self] in
                 defer {
                     if let self, self.displayChangeGeneration == generation {
@@ -3244,6 +3517,7 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
                 }
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 guard !Task.isCancelled, let self = self else { return }
+                guard self.validateDisplayRestore(restoreToken, stage: "before display event capture") else { return }
                 let settledWindows = self.captureAllWindows(for: newFP, silent: true)
                 let stableWindows = self.holdingHeldWindows(settledWindows, screenKey: newFP.key)
                 self.autoSaveStore?.record(
@@ -3824,7 +4098,12 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
 
     private func updateCoordinatedShrinkDetector(with frames: [CGWindowID: CGRect]) {
         let eligibleWindowIDs = Set(liveRecords.compactMap(\.cgWindowID))
-        let detectorIsPaused = isHandlingDisplayChange || isSettlingContestedWindows || isRestoreInFlight
+        let detectorIsPaused = isHandlingDisplayChange
+            || isSettlingContestedWindows
+            || isSettlingRestoredLayout
+            || isRestoreInFlight
+            || isFocusedOnNonDesktopSpace
+            || !WindowSpaces.isCurrentSpaceDesktop()
 
         if detectorIsPaused {
             coordinatedShrinkDetector.reset(with: frames, eligibleWindowIDs: eligibleWindowIDs)
@@ -3838,15 +4117,18 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
             return
         }
 
-        switch coordinatedShrinkDetector.observe(frames, at: Date()) {
+        switch coordinatedShrinkDetector.observe(frames, at: Date(), isSystemOverviewActive: isOverviewActive) {
         case .none:
             break
         case .activated(let windowCount):
             log("Detected coordinated shrink across \(windowCount) windows — suppressing auto-layout until the overview ends",
-                level: .verbose, type: .autoSave)
+                level: .moderate, type: .autoSave)
         case .recovered:
             log("Coordinated window shrink ended — auto-layout capture resumed",
-                level: .verbose, type: .autoSave)
+                level: .moderate, type: .autoSave)
+        case .timedOut(let elapsed):
+            log(String(format: "Coordinated window shrink guard timed out after %.1fs — resuming auto-layout capture", elapsed),
+                level: .moderate, type: .autoSave)
         }
     }
 
@@ -3860,7 +4142,7 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
         let eligibleWindowIDs = Set(records.compactMap(\.cgWindowID))
         if coordinatedShrinkDetector.commitStable(frames, eligibleWindowIDs: eligibleWindowIDs, at: Date()) {
             log("Coordinated-shrink guard released after the overview ended",
-                level: .verbose, type: .autoSave)
+                level: .moderate, type: .autoSave)
         }
     }
 
@@ -3874,14 +4156,17 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
             case none
             case activated(Int)
             case recovered
+            case timedOut(TimeInterval)
         }
 
         private static let minimumWindowCount = 3
         private static let shrinkScale: CGFloat = 0.75
         private static let simultaneityWindow: TimeInterval = 1
         private static let recoveryTolerance: CGFloat = 12
+        private static let maxSuppressionDuration: TimeInterval = 15
 
         private(set) var isActive = false
+        private var activatedAt: Date?
         private var baselineFrames: [CGWindowID: CGRect] = [:]
         private var shrinkObservedAt: [CGWindowID: Date] = [:]
         private var shrinkOriginalFrames: [CGWindowID: CGRect] = [:]
@@ -3903,7 +4188,9 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
             }
         }
 
-        mutating func observe(_ currentFrames: [CGWindowID: CGRect], at now: Date) -> Event {
+        mutating func observe(_ currentFrames: [CGWindowID: CGRect],
+                              at now: Date,
+                              isSystemOverviewActive: Bool) -> Event {
             guard !baselineFrames.isEmpty else { return .none }
 
             if isActive {
@@ -3912,14 +4199,16 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
                           let current = currentFrames[windowID] else { return false }
                     return Self.framesMatch(current, original, tolerance: Self.recoveryTolerance)
                 }
-                guard hasReturned else { return .none }
+                let elapsed = activatedAt.map { now.timeIntervalSince($0) } ?? 0
+                let didTimeOut = !isSystemOverviewActive && elapsed >= Self.maxSuppressionDuration
+                guard hasReturned || didTimeOut else { return .none }
 
                 let trackedIDs = Set(baselineFrames.keys)
                 baselineFrames = Self.frames(currentFrames, restrictedTo: trackedIDs)
                 clearOverviewState()
                 shrinkObservedAt.removeAll()
                 shrinkOriginalFrames.removeAll()
-                return .recovered
+                return hasReturned ? .recovered : .timedOut(elapsed)
             }
 
             // A previous resize only remains part of this burst while that
@@ -3969,6 +4258,7 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
                 guard originalFrames.count >= Self.minimumWindowCount else { continue }
 
                 isActive = true
+                activatedAt = now
                 overviewWindowIDs = Set(originalFrames.keys)
                 overviewOriginalFrames = originalFrames
                 return .activated(overviewWindowIDs.count)
@@ -4007,6 +4297,7 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
 
         private mutating func clearOverviewState() {
             isActive = false
+            activatedAt = nil
             overviewWindowIDs.removeAll()
             overviewOriginalFrames.removeAll()
             overviewEndObserved = false
@@ -4990,8 +5281,572 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
 
     // MARK: - Restore
 
-    private func restore(snapshot: LayoutSnapshot, animated: Bool, specificAppBundleID: String? = nil, isAppLaunch: Bool = false, showNotification: Bool = true, skipCommandSend: Bool = false, triggerSubtitle: String? = nil, displayConnection: DisplayConnectionRestoreContext? = nil, completion: (@MainActor () -> Void)? = nil) {
+    private struct ResolvedTarget {
+        let record: WindowRecord
+        let element: AXUIElement
+        let targetFrame: CGRect
+        let liveRecord: WindowRecord?
+    }
+
+    private struct AppResolutionOutcome {
+        var targets: [ResolvedTarget] = []
+        var deferred: Bool = false
+        var recordsWithoutAWindow: Set<UUID> = []
+        var recordsHeldUntilShown: Set<UUID> = []
+        var heldUntilShown: HeldUntilShown? = nil
+    }
+
+    private struct PhaseAppBatch {
+        let bundleID: String
+        let app: NSRunningApplication
+        let records: [WindowRecord]
+        let allowBroadcast: Bool
+    }
+
+    private static func isAXFullScreen(_ element: AXUIElement) -> Bool {
+        var fsRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, "AXFullScreen" as CFString, &fsRef) == .success,
+              let val = fsRef as? Bool else {
+            return false
+        }
+        return val
+    }
+
+    /// Switches focus back to the Desktop Space if the user triggered a full restore
+    /// while inside a full-screen or non-desktop Space, so Phase 1 can reach desktop windows.
+    private func ensureFocusedOnDesktopSpaceIfNeeded() async {
+        guard !WindowSpaces.isCurrentSpaceDesktop() else { return }
+        log("Full restore started while on a non-desktop Space — switching to Desktop Space first", level: .moderate, type: .restore)
+        if let finder = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == "com.apple.finder" }) {
+            finder.activate()
+        }
+        for _ in 1...24 { // up to ~1.2s
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            if WindowSpaces.isCurrentSpaceDesktop() {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                return
+            }
+        }
+    }
+
+    private func isAppAlreadyFullScreenOnTargetScreen(
+        appRecords: [WindowRecord],
+        liveRecords: [WindowRecord]
+    ) -> Bool {
+        let isTemplateRecord = appRecords.count == 1
+            && appRecords[0].cgWindowID == nil
+            && appRecords[0].windowID.windowTitle.isEmpty
+
+        if isTemplateRecord, let template = appRecords.first {
+            guard template.isNativeFullScreen || template.isFullScreenMode else { return false }
+            let liveAppWindows = liveRecords.filter {
+                $0.windowID.appBundleID == template.windowID.appBundleID
+            }
+            guard !liveAppWindows.isEmpty else { return false }
+            return liveAppWindows.allSatisfy { liveWindow in
+                guard liveWindow.isNativeFullScreen || liveWindow.isFullScreenMode else { return false }
+                return liveWindow.screenName == template.screenName
+                    || (liveWindow.screenFrame != nil && template.screenFrame != nil
+                        && abs(liveWindow.screenFrame!.origin.x - template.screenFrame!.origin.x) < 5
+                        && abs(liveWindow.screenFrame!.origin.y - template.screenFrame!.origin.y) < 5)
+            }
+        }
+
+        return appRecords.allSatisfy { record in
+            guard record.isNativeFullScreen || record.isFullScreenMode else { return false }
+            guard let lr = liveRecords.first(where: {
+                if let targetCGID = record.cgWindowID, let liveCGID = $0.cgWindowID, targetCGID == liveCGID {
+                    return true
+                }
+                return $0.windowID.appBundleID == record.windowID.appBundleID &&
+                (record.windowID.windowTitle.isEmpty ? $0.windowID.appWindowIndex == record.windowID.appWindowIndex : $0.windowID.windowTitle == record.windowID.windowTitle)
+            }) else { return false }
+            guard lr.isNativeFullScreen || lr.isFullScreenMode else { return false }
+            return lr.screenName == record.screenName
+                || (lr.screenFrame != nil && record.screenFrame != nil
+                    && abs(lr.screenFrame!.origin.x - record.screenFrame!.origin.x) < 5
+                    && abs(lr.screenFrame!.origin.y - record.screenFrame!.origin.y) < 5)
+        }
+    }
+
+    private func matchingLiveRecord(for record: WindowRecord, in liveRecords: [WindowRecord]) -> WindowRecord? {
+        let appLive = liveRecords.filter { $0.windowID.appBundleID == record.windowID.appBundleID }
+        if let targetCGID = record.cgWindowID,
+           let match = appLive.first(where: { $0.cgWindowID == targetCGID }) {
+            return match
+        }
+        if !record.windowID.windowTitle.isEmpty,
+           let match = appLive.first(where: { $0.windowID.windowTitle == record.windowID.windowTitle }) {
+            return match
+        }
+        if let match = appLive.first(where: { $0.windowID.appWindowIndex == record.windowID.appWindowIndex }) {
+            return match
+        }
+        return appLive.count == 1 ? appLive.first : nil
+    }
+
+    private func resolveTargetsForApp(
+        bundleID: String,
+        appRecords: [WindowRecord],
+        app: NSRunningApplication,
+        liveRecords: [WindowRecord],
+        allowActivateWhenEmpty: Bool,
+        requireFullScreenAXWindowIfAvailable: Bool,
+        allowBroadcastExtraWindows: Bool
+    ) async -> AppResolutionOutcome {
+        var outcome = AppResolutionOutcome()
+        let pid = app.processIdentifier
+        let appElement = AXUIElementCreateApplication(pid)
+
+        var windowListRef: CFTypeRef?
+        var wins: [AXUIElement] = []
+        if AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowListRef) == .success,
+           let foundWins = windowListRef as? [AXUIElement] {
+            wins = foundWins
+        }
+
+        let hasLiveWindow = liveRecords.contains(where: { $0.windowID.appBundleID == bundleID })
+        let currentlyInFullScreenSpace = liveRecords.contains(where: {
+            $0.windowID.appBundleID == bundleID && $0.isNativeFullScreen
+        }) || WindowManager.isOnFullScreenSpace(pid: pid)
+
+        // An app parked on another regular Desktop Space (not a full-screen Space)
+        // must never be activated just to read AX windows, to avoid jumping Spaces
+        // unnecessarily during a restore.
+        let parkedOnOtherRegularDesktop = wins.isEmpty
+            && WindowManager.isParkedOnAnotherSpace(pid: pid)
+            && !currentlyInFullScreenSpace
+
+        let needsFullScreenFocus = requireFullScreenAXWindowIfAvailable
+            && currentlyInFullScreenSpace
+            && !wins.contains(where: { Self.isAXFullScreen($0) })
+
+        if parkedOnOtherRegularDesktop {
+            self.log("↪️ '\(bundleID)' is parked on another Space — not activating it", level: .verbose, type: .restore)
+        } else if hasLiveWindow && ((wins.isEmpty && allowActivateWhenEmpty) || needsFullScreenFocus) {
+            // Activate the app and retry — necessary for full-screen Space occupants
+            app.activate()
+            for _ in 1...4 {
+                try? await Task.sleep(nanoseconds: 200_000_000) // 200ms
+                if AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowListRef) == .success,
+                   let foundWins = windowListRef as? [AXUIElement], !foundWins.isEmpty {
+                    wins = foundWins
+                    if !needsFullScreenFocus || wins.contains(where: { Self.isAXFullScreen($0) }) {
+                        break
+                    }
+                }
+            }
+        }
+
+        if wins.isEmpty {
+            // Final fallback: kAXChildren (for non-standard apps like VLC)
+            if AXUIElementCopyAttributeValue(appElement, kAXChildrenAttribute as CFString, &windowListRef) == .success,
+               let children = windowListRef as? [AXUIElement] {
+                wins = children.filter { child in
+                    var roleRef: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(child, kAXRoleAttribute as CFString, &roleRef) == .success,
+                       let role = roleRef as? String {
+                        if role == kAXWindowRole { return true }
+                        var subroleRef: CFTypeRef?
+                        if AXUIElementCopyAttributeValue(child, kAXSubroleAttribute as CFString, &subroleRef) == .success,
+                           let subrole = subroleRef as? String {
+                            return subrole == kAXStandardWindowSubrole ||
+                                   subrole == kAXFloatingWindowSubrole ||
+                                   subrole == kAXDialogSubrole
+                        }
+                    }
+                    return false
+                }
+            }
+        }
+
+        guard !wins.isEmpty else {
+            if hasLiveWindow {
+                outcome.deferred = true
+                self.log("⏸️ Holding \(appRecords.count) window(s) of '\(bundleID)' — parked on another Space, will restore on the way there",
+                         level: .moderate, type: .restore)
+            } else {
+                self.log("⏭️ Skipping '\(bundleID)' — app has no windows", level: .verbose, type: .restore)
+            }
+            return outcome
+        }
+
+        // When exiting full-screen in Phase 2, prioritize AX windows currently in full-screen
+        var unclaimed = requireFullScreenAXWindowIfAvailable
+            ? wins.sorted { Self.isAXFullScreen($0) && !Self.isAXFullScreen($1) }
+            : wins
+        var matchedTargetsForApp: [ResolvedTarget] = []
+
+        func getTitle(of el: AXUIElement) -> String {
+            var tv: CFTypeRef?
+            if AXUIElementCopyAttributeValue(el, kAXTitleAttribute as CFString, &tv) == .success,
+               let t = tv as? String {
+                return t
+            }
+            return ""
+        }
+
+        func makeResolvedTarget(record: WindowRecord,
+                                element: AXUIElement,
+                                targetFrame: CGRect) -> ResolvedTarget {
+            let elementCGWindowID = WindowManager.windowNumber(of: element)
+            let isGenericTemplate = record.cgWindowID == nil
+                && record.windowID.windowTitle.isEmpty
+                && record.windowID.appWindowIndex == 0
+            let title = getTitle(of: element)
+            let liveRecord: WindowRecord?
+            if let elementCGWindowID {
+                liveRecord = liveRecords.first { $0.cgWindowID == elementCGWindowID }
+            } else if !title.isEmpty {
+                liveRecord = liveRecords.first {
+                    $0.windowID.appBundleID == record.windowID.appBundleID
+                        && $0.windowID.windowTitle == title
+                }
+            } else if isGenericTemplate {
+                liveRecord = nil
+            } else {
+                liveRecord = liveRecords.first {
+                    $0.windowID.appBundleID == record.windowID.appBundleID
+                        && $0.windowID.appWindowIndex == record.windowID.appWindowIndex
+                }
+            }
+
+            var targetRecord = record
+            if let liveRecord {
+                targetRecord = WindowRecord(
+                    id: record.id,
+                    windowID: liveRecord.windowID,
+                    cgWindowID: liveRecord.cgWindowID,
+                    globalFrame: record.globalFrame,
+                    screenKey: record.screenKey,
+                    screenFrame: record.screenFrame,
+                    screenName: record.screenName,
+                    savedAt: record.savedAt,
+                    zIndex: liveRecord.zIndex,
+                    isFullScreenMode: record.isFullScreenMode,
+                    isNativeFullScreen: record.isNativeFullScreen
+                )
+            } else if let elementCGWindowID {
+                targetRecord.cgWindowID = elementCGWindowID
+            } else if isGenericTemplate, !title.isEmpty {
+                targetRecord = WindowRecord(
+                    id: record.id,
+                    windowID: WindowID(appBundleID: record.windowID.appBundleID,
+                                       appName: record.windowID.appName,
+                                       windowTitle: title,
+                                       appWindowIndex: record.windowID.appWindowIndex),
+                    cgWindowID: nil,
+                    globalFrame: record.globalFrame,
+                    screenKey: record.screenKey,
+                    screenFrame: record.screenFrame,
+                    screenName: record.screenName,
+                    savedAt: record.savedAt,
+                    zIndex: record.zIndex,
+                    isFullScreenMode: record.isFullScreenMode,
+                    isNativeFullScreen: record.isNativeFullScreen
+                )
+            }
+
+            return ResolvedTarget(record: targetRecord,
+                                  element: element,
+                                  targetFrame: targetFrame,
+                                  liveRecord: liveRecord)
+        }
+
+        func matchScore(_ rec: WindowRecord, _ el: AXUIElement) -> CGFloat? {
+            guard let frame = self.getCurrentFrame(of: el) else { return nil }
+            let targetSize = rec.globalFrame.size
+            let targetAspect = targetSize.width / max(targetSize.height, 1)
+            let elAspect = frame.width / max(frame.height, 1)
+            let aspectDiff = abs(elAspect - targetAspect)
+            let targetArea = targetSize.width * targetSize.height
+            let elArea = frame.width * frame.height
+            let areaDiff = abs(elArea - targetArea) / max(targetArea, 1)
+            return aspectDiff * 2.0 + areaDiff
+        }
+
+        // Pass 0: CGWindowID match
+        for rec in appRecords {
+            guard let cgid = rec.cgWindowID,
+                  let idx = unclaimed.firstIndex(where: { WindowManager.windowNumber(of: $0) == cgid })
+            else { continue }
+            let element = unclaimed[idx]
+            if let own = matchScore(rec, element),
+               let best = unclaimed.compactMap({ matchScore(rec, $0) }).min(),
+               own > best {
+                continue
+            }
+            unclaimed.remove(at: idx)
+            let target = self.calculateTargetFrame(for: rec)
+            matchedTargetsForApp.append(makeResolvedTarget(record: rec, element: element, targetFrame: target))
+        }
+
+        // Pass 1: Exact title match
+        for rec in appRecords {
+            if matchedTargetsForApp.contains(where: { $0.record.id == rec.id }) { continue }
+            guard !rec.windowID.windowTitle.isEmpty else { continue }
+            if let idx = unclaimed.firstIndex(where: { getTitle(of: $0) == rec.windowID.windowTitle }) {
+                let element = unclaimed.remove(at: idx)
+                let target = self.calculateTargetFrame(for: rec)
+                matchedTargetsForApp.append(makeResolvedTarget(record: rec, element: element, targetFrame: target))
+            }
+        }
+
+        // Pass 2: Fuzzy title match
+        for rec in appRecords {
+            if matchedTargetsForApp.contains(where: { $0.record.id == rec.id }) { continue }
+            guard !rec.windowID.windowTitle.isEmpty else { continue }
+            let targetTitle = rec.windowID.windowTitle
+            if let idx = unclaimed.firstIndex(where: {
+                let t = getTitle(of: $0)
+                return t.contains(targetTitle) || targetTitle.contains(t)
+            }) {
+                let element = unclaimed.remove(at: idx)
+                let target = self.calculateTargetFrame(for: rec)
+                matchedTargetsForApp.append(makeResolvedTarget(record: rec, element: element, targetFrame: target))
+            }
+        }
+
+        // Pass 3: Size and aspect ratio similarity
+        let unmatchedRecords = appRecords.filter { rec in
+            !matchedTargetsForApp.contains(where: { $0.record.id == rec.id })
+        }
+        var scoredPairs: [(recordIndex: Int, element: AXUIElement, score: CGFloat)] = []
+        for (recordIndex, rec) in unmatchedRecords.enumerated() {
+            for el in unclaimed {
+                if let score = matchScore(rec, el) {
+                    scoredPairs.append((recordIndex, el, score))
+                }
+            }
+        }
+        scoredPairs.sort { $0.score < $1.score }
+
+        var claimedRecordIndices = Set<Int>()
+        for pair in scoredPairs {
+            guard !claimedRecordIndices.contains(pair.recordIndex) else { continue }
+            guard let idx = unclaimed.firstIndex(where: { CFEqual($0, pair.element) }) else { continue }
+            let element = unclaimed.remove(at: idx)
+            let rec = unmatchedRecords[pair.recordIndex]
+            claimedRecordIndices.insert(pair.recordIndex)
+            let target = self.calculateTargetFrame(for: rec)
+            matchedTargetsForApp.append(makeResolvedTarget(record: rec, element: element, targetFrame: target))
+        }
+
+        // Pass 4: Fallback index match
+        let remainingRecords = appRecords.filter { rec in
+            !matchedTargetsForApp.contains(where: { $0.record.id == rec.id })
+        }
+        let sortedRemaining = remainingRecords.sorted(by: { $0.windowID.appWindowIndex < $1.windowID.appWindowIndex })
+        var recordsWithNoWindow = 0
+        for rec in sortedRemaining {
+            guard !unclaimed.isEmpty else {
+                recordsWithNoWindow += 1
+                outcome.recordsWithoutAWindow.insert(rec.id)
+                continue
+            }
+            let element = unclaimed.removeFirst()
+            let target = self.calculateTargetFrame(for: rec)
+            matchedTargetsForApp.append(makeResolvedTarget(record: rec, element: element, targetFrame: target))
+        }
+        if recordsWithNoWindow > 0 {
+            self.log("↩️ '\(bundleID)': skipped \(recordsWithNoWindow) saved window(s) that no longer exist — \(wins.count) live window(s) for \(appRecords.count) record(s)",
+                     level: .moderate, type: .restore)
+        }
+
+        // Hold minimised or hidden windows until shown
+        let appHidden = app.isHidden
+        var minimisedHere: [AXUIElement] = []
+        matchedTargetsForApp.removeAll { target in
+            let minimised = WindowManager.isMinimised(target.element)
+            guard appHidden || minimised else { return false }
+            if minimised { minimisedHere.append(target.element) }
+            outcome.recordsHeldUntilShown.insert(target.record.id)
+            return true
+        }
+        unclaimed.removeAll { appHidden || WindowManager.isMinimised($0) }
+        if appHidden || !minimisedHere.isEmpty {
+            outcome.heldUntilShown = HeldUntilShown(minimisedWindows: minimisedHere, appWasHidden: appHidden)
+            let why = appHidden ? "the app is hidden" : "\(minimisedHere.count) minimised"
+            self.log("⏸️ Holding window(s) of '\(bundleID)' — \(why); will restore when shown",
+                     level: .moderate, type: .restore)
+        }
+
+        // Broadcast mode for extra unclaimed windows
+        if allowBroadcastExtraWindows, let templateRecord = appRecords.first {
+            let target = self.calculateTargetFrame(for: templateRecord)
+            for extraWin in unclaimed {
+                matchedTargetsForApp.append(makeResolvedTarget(record: templateRecord,
+                                                               element: extraWin,
+                                                               targetFrame: target))
+            }
+            unclaimed.removeAll()
+        }
+
+        outcome.targets = matchedTargetsForApp
+        return outcome
+    }
+
+    private func applyResolvedTargets(
+        _ targets: [ResolvedTarget],
+        snapshotName: String,
+        generationAtStart: Int,
+        primaryScreenH: CGFloat,
+        animated: Bool,
+        updatedRunningApps: [Int32: NSRunningApplication],
+        displayRestoreToken: DisplayRestoreToken? = nil
+    ) async -> (restoredCount: Int, didModifyAnyWindow: Bool, abandoned: Bool) {
+        var restoredCount = 0
+        var didModifyAnyWindow = false
+
+        for targetItem in targets {
+            guard self.displayChangeGeneration == generationAtStart else {
+                self.log("⏹️ Abandoning the restore of '\(snapshotName)' — the displays changed while it was placing windows", level: .moderate, type: .restore)
+                return (restoredCount, didModifyAnyWindow, true)
+            }
+            if let displayRestoreToken,
+               !self.validateDisplayRestore(displayRestoreToken, stage: "window placement") {
+                return (restoredCount, didModifyAnyWindow, true)
+            }
+            let record = targetItem.record
+            let appName = record.windowID.appBundleID
+            let target = targetItem.targetFrame
+
+            if !updatedRunningApps.values.contains(where: { $0.bundleIdentifier == appName || $0.localizedName == appName }) {
+                continue
+            }
+
+            if (record.isNativeFullScreen || record.isFullScreenMode) {
+                let liveRecord = targetItem.liveRecord
+                if let liveRecord = liveRecord, liveRecord.isNativeFullScreen || liveRecord.isFullScreenMode {
+                    let sameScreen = liveRecord.screenName == record.screenName ||
+                                     (liveRecord.screenFrame != nil && record.screenFrame != nil &&
+                                      abs(liveRecord.screenFrame!.origin.x - record.screenFrame!.origin.x) < 5 &&
+                                      abs(liveRecord.screenFrame!.origin.y - record.screenFrame!.origin.y) < 5)
+                    if sameScreen {
+                        self.log("ℹ️ Skipping '\(appName)' — already full-screen on target display", level: .verbose, type: .restore)
+                        continue
+                    }
+                }
+            }
+
+            self.log("→ Restoring '\(appName)' window", level: .verbose)
+
+            var success = false
+            var windowModified = false
+
+            let liveRecord = targetItem.liveRecord
+            let res = await self.restoreViaAX(
+                win: targetItem.element,
+                record: record,
+                targetFrame: target,
+                primaryScreenH: primaryScreenH,
+                liveRecord: liveRecord,
+                animated: animated,
+                displayRestoreToken: displayRestoreToken
+            )
+            success = res.success
+            windowModified = res.didModify
+
+            if let displayRestoreToken,
+               !self.validateDisplayRestore(displayRestoreToken, stage: "after AX window placement") {
+                didModifyAnyWindow = didModifyAnyWindow || windowModified
+                return (restoredCount, didModifyAnyWindow, true)
+            }
+
+            if !success {
+                if let displayRestoreToken,
+                   !self.validateDisplayRestore(displayRestoreToken, stage: "before AppleScript fallback") {
+                    didModifyAnyWindow = didModifyAnyWindow || windowModified
+                    return (restoredCount, didModifyAnyWindow, true)
+                }
+                self.log("⚠️ AX failed or unavailable for '\(appName)', trying AppleScript...", level: .verbose, type: .system)
+                success = await self.restoreViaOsascript(record: record, targetFrame: target, primaryScreenH: primaryScreenH)
+                windowModified = true
+                if let displayRestoreToken,
+                   !self.validateDisplayRestore(displayRestoreToken, stage: "after AppleScript fallback") {
+                    didModifyAnyWindow = didModifyAnyWindow || windowModified
+                    return (restoredCount, didModifyAnyWindow, true)
+                }
+            }
+
+            if windowModified {
+                didModifyAnyWindow = true
+            }
+
+            if success {
+                restoredCount += 1
+                if record.isNativeFullScreen {
+                    // Allow macOS Space transition to settle before restoring subsequent windows
+                    try? await Task.sleep(nanoseconds: 800_000_000) // 800ms
+                }
+            }
+        }
+
+        return (restoredCount, didModifyAnyWindow, false)
+    }
+
+    /// Quick verification and correction pass on Desktop windows right before Phase 3 switches
+    /// Spaces into full-screen, ensuring non-full-screen windows (including any foreground app)
+    /// are settled in their exact positions before focus leaves the Desktop Space.
+    private func verifyDesktopTargetsBeforeFullScreenEntry(
+        _ desktopTargets: [ResolvedTarget],
+        generationAtStart: Int,
+        primaryScreenH: CGFloat,
+        displayRestoreToken: DisplayRestoreToken? = nil
+    ) async {
+        let verifiable = desktopTargets.filter { !$0.record.isNativeFullScreen && !$0.record.isFullScreenMode }
+        guard !verifiable.isEmpty else { return }
+
+        try? await Task.sleep(nanoseconds: 250_000_000)
+
+        for _ in 1...3 {
+            guard self.displayChangeGeneration == generationAtStart else { return }
+            if let displayRestoreToken,
+               !self.validateDisplayRestore(displayRestoreToken, stage: "desktop target verification") {
+                return
+            }
+            var anyMismatched = false
+            for target in verifiable {
+                if let displayRestoreToken,
+                   !self.validateDisplayRestore(displayRestoreToken, stage: "desktop target verification") {
+                    return
+                }
+                let wanted = target.targetFrame
+                let axY = primaryScreenH - wanted.origin.y - wanted.height
+                let wantedAX = CGRect(x: wanted.origin.x, y: axY, width: wanted.width, height: wanted.height)
+                if let currentAX = Self.axFrame(of: target.element),
+                   Self.framesAgree(currentAX, wantedAX) {
+                    continue
+                }
+                anyMismatched = true
+                var position = CGPoint(x: wanted.origin.x, y: axY)
+                var size = wanted.size
+                if let v = AXValueCreate(.cgPoint, &position) {
+                    _ = AXUIElementSetAttributeValue(target.element, kAXPositionAttribute as CFString, v)
+                }
+                if let v = AXValueCreate(.cgSize, &size) {
+                    _ = AXUIElementSetAttributeValue(target.element, kAXSizeAttribute as CFString, v)
+                }
+            }
+            if !anyMismatched { break }
+            try? await Task.sleep(nanoseconds: 120_000_000)
+        }
+    }
+
+    private func restore(snapshot: LayoutSnapshot, animated: Bool, specificAppBundleID: String? = nil, isAppLaunch: Bool = false, showNotification: Bool = true, skipCommandSend: Bool = false, triggerSubtitle: String? = nil, displayConnection: DisplayConnectionRestoreContext? = nil, displayRestoreToken: DisplayRestoreToken? = nil, completion: (@MainActor () -> Void)? = nil) {
         let fp = ScreenFingerprint.current()
+
+        if let displayRestoreToken {
+            guard snapshot.screenKey == displayRestoreToken.screenKey,
+                  validateDisplayRestore(displayRestoreToken, stage: "restore entry") else {
+                log(
+                    "Skipping display restore: snapshot key \(snapshot.screenKey) does not match expected key \(displayRestoreToken.screenKey)",
+                    level: .moderate,
+                    type: .restore
+                )
+                return
+            }
+        }
 
         if !hasAccessibilityPermission {
             log("⚠️ Accessibility permission not active — grant it in System Settings › Privacy & Security › Accessibility / Device Control", level: .necessary)
@@ -5023,6 +5878,9 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
         // including the early returns.
         restoresInFlight += 1
         invalidateCoordinatedShrinkBaseline()
+        hasPendingMovementWaitingForDesktop = false
+        pendingMovementScreenKey = nil
+        autoSaveStore?.discardPendingMovement(reason: "restore started")
         if !isAppLaunch {
             isSettlingRestoredLayout = true
             restoreSettlingTask?.cancel()
@@ -5037,6 +5895,7 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
 
         Task { [self] in
             var didQueueRestoreNotification = false
+            var didScheduleSettlingReset = false
             defer {
                 if let displayConnection,
                    displayConnection.showHelloPill,
@@ -5044,42 +5903,29 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
                    self.displayChangeGeneration == generationAtStart {
                     self.deliverDisplayConnectionNotchFallback(title: displayConnection.title)
                 }
+                if !isAppLaunch && !didScheduleSettlingReset {
+                    self.isSettlingRestoredLayout = false
+                }
                 self.restoresInFlight -= 1
+            }
+            if let displayRestoreToken,
+               !self.validateDisplayRestore(displayRestoreToken, stage: "restore task start") {
+                return
             }
             let runningApps = Dictionary(
                 NSWorkspace.shared.runningApplications.map { ($0.processIdentifier, $0) },
                 uniquingKeysWith: { _, new in new }
             )
             let fp = ScreenFingerprint.current()
-            let liveRecords = self.captureAllWindows(for: fp, silent: true)
+            var liveRecords = self.captureAllWindows(for: fp, silent: true)
 
-            // ---------- Pre-resolve AX window targets grouped by application ----------
-            struct ResolvedTarget {
-                let record: WindowRecord
-                let element: AXUIElement
-                let targetFrame: CGRect
-                let liveRecord: WindowRecord?
-            }
             var resolvedTargets: [ResolvedTarget] = []
             var deferredBundleIDs: Set<String> = []
             /// Records describing windows that no longer exist, so nothing was
-            /// written for them. Verification and the summary both work from
-            /// `records` rather than `resolvedTargets`, so without this they
-            /// check a window that was deliberately never touched, mark the app
-            /// mismatched, find nothing to re-apply, and warn that a restore
-            /// failed which in fact declined to run. Exactly the failure the
-            /// `deferredBundleIDs` filter below already prevents, except that
-            /// one is per-bundle and this has to be per-record: the application
-            /// does have reachable windows, and those were restored correctly.
+            /// written for them.
             var recordsWithoutAWindow: Set<UUID> = []
             /// Records whose window is not displayed: minimised, or its app is
-            /// hidden. Nothing is written to them. A frame set on a minimised
-            /// window never shows in the window server's on-screen list, so
-            /// verification can never confirm it, and the window was marked
-            /// contested and nudged "via another display" indefinitely.
-            /// Measured on Safari: a minimised Private Browsing window nudged
-            /// from 08:13:37 until at least 08:14:41, with every write logged
-            /// as a success. Held instead, and restored when it is shown.
+            /// hidden. Held instead, and restored when it is shown.
             var recordsHeldUntilShown: Set<UUID> = []
             var heldUntilShownByApp: [String: HeldUntilShown] = [:]
 
@@ -5095,6 +5941,10 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
                 if !missingBundleIDs.isEmpty {
                     self.log("🚀 Launching \(missingBundleIDs.count) closed application(s) for full restore...", level: .necessary, type: .restore)
                     for (index, bundleID) in missingBundleIDs.enumerated() {
+                        if let displayRestoreToken,
+                           !self.validateDisplayRestore(displayRestoreToken, stage: "before launching apps") {
+                            return
+                        }
                         let sampleName = groupedRecords[bundleID]?.first?.windowID.appName ?? bundleID
                         if showNotification {
                             self.deliverNotification(
@@ -5107,25 +5957,12 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
                         }
 
                         let launched: Bool
-                        // The bundle identifier is the reliable route. Falling
-                        // back to the app's name covers a bundle LaunchServices
-                        // has not registered, which is why the deprecated
-                        // name-based launch was here.
                         let resolvedURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
                             ?? WindowManager.applicationURL(named: sampleName)
                         if let appURL = resolvedURL {
                             let configuration = NSWorkspace.OpenConfiguration()
                             configuration.activates = false
                             configuration.addsToRecentItems = false
-
-                            // The async form, rather than blocking a thread on a
-                            // semaphore from inside an async function — which is
-                            // an error in the Swift 6 language mode, and risks
-                            // deadlocking the cooperative pool before then.
-                            //
-                            // The four second bound is kept: the semaphore had
-                            // one, and a launch that never returns would
-                            // otherwise stall the whole restore.
                             launched = await WindowManager.launch(appURL, configuration: configuration)
                         } else {
                             launched = false
@@ -5138,6 +5975,10 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
                         } else {
                             self.log("⚠️ Could not launch '\(sampleName)'", level: .moderate, type: .restore)
                         }
+                        if let displayRestoreToken,
+                           !self.validateDisplayRestore(displayRestoreToken, stage: "after launching app") {
+                            return
+                        }
                     }
                 }
             }
@@ -5148,427 +5989,7 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
                 uniquingKeysWith: { _, new in new }
             )
 
-            for (bundleID, appRecords) in groupedRecords {
-                guard self.displayChangeGeneration == generationAtStart else {
-                    self.log("⏹️ Abandoning the restore of '\(snapshot.name)' — the displays changed while it was resolving windows", level: .moderate, type: .restore)
-                    return
-                }
-                // Skip if app is still not running
-                guard let app = updatedRunningApps.values.first(where: { $0.bundleIdentifier == bundleID || $0.localizedName == bundleID }) else {
-                    self.log("⏭️ Skipping '\(bundleID)' — app is not running", level: .verbose, type: .restore)
-                    continue
-                }
-
-                // If all records for this app are already full-screen on the target screen, skip AX resolution & DO NOT activate/focus!
-                let isTemplateRecord = appRecords.count == 1
-                    && appRecords[0].cgWindowID == nil
-                    && appRecords[0].windowID.windowTitle.isEmpty
-                let isAlreadyFullScreenOnTargetScreen: Bool = {
-                    if isTemplateRecord, let template = appRecords.first {
-                        guard template.isNativeFullScreen || template.isFullScreenMode else { return false }
-                        let liveAppWindows = liveRecords.filter {
-                            $0.windowID.appBundleID == template.windowID.appBundleID
-                        }
-                        guard !liveAppWindows.isEmpty else { return false }
-                        return liveAppWindows.allSatisfy { liveWindow in
-                            guard liveWindow.isNativeFullScreen || liveWindow.isFullScreenMode else { return false }
-                            return liveWindow.screenName == template.screenName
-                                || (liveWindow.screenFrame != nil && template.screenFrame != nil
-                                    && abs(liveWindow.screenFrame!.origin.x - template.screenFrame!.origin.x) < 5
-                                    && abs(liveWindow.screenFrame!.origin.y - template.screenFrame!.origin.y) < 5)
-                        }
-                    }
-
-                    return appRecords.allSatisfy { record in
-                        guard record.isNativeFullScreen || record.isFullScreenMode else { return false }
-                        guard let lr = liveRecords.first(where: {
-                            if let targetCGID = record.cgWindowID, let liveCGID = $0.cgWindowID, targetCGID == liveCGID {
-                                return true
-                            }
-                            return $0.windowID.appBundleID == record.windowID.appBundleID &&
-                            (record.windowID.windowTitle.isEmpty ? $0.windowID.appWindowIndex == record.windowID.appWindowIndex : $0.windowID.windowTitle == record.windowID.windowTitle)
-                        }) else { return false }
-                        guard lr.isNativeFullScreen || lr.isFullScreenMode else { return false }
-                        return lr.screenName == record.screenName
-                            || (lr.screenFrame != nil && record.screenFrame != nil
-                                && abs(lr.screenFrame!.origin.x - record.screenFrame!.origin.x) < 5
-                                && abs(lr.screenFrame!.origin.y - record.screenFrame!.origin.y) < 5)
-                    }
-                }()
-
-                if isAlreadyFullScreenOnTargetScreen {
-                    self.log("ℹ️ Skipping AX resolution & activation for '\(bundleID)' — already full-screen on target display", level: .verbose, type: .restore)
-                    continue
-                }
-                
-                let pid = app.processIdentifier
-                let appElement = AXUIElementCreateApplication(pid)
-                
-                // Fetch the live AX window list.
-                // IMPORTANT: apps currently in full-screen on a different Mission Control Space
-                // often return an EMPTY kAXWindowsAttribute until activated.
-                // We must activate + retry (same logic as resolveAXWindow) to get their AX element.
-                var windowListRef: CFTypeRef?
-                var wins: [AXUIElement] = []
-                if AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowListRef) == .success,
-                   let foundWins = windowListRef as? [AXUIElement] {
-                    wins = foundWins
-                }
-                
-                // An app parked on another Space is not activated.
-                //
-                // Accessibility lists only the windows on the current Space (and
-                // minimised ones), so such an app always reads as empty here. With
-                // System Settings > Desktop & Dock > "When switching to an
-                // application, switch to a Space with open windows" turned on,
-                // `activate()` then moves the user to that app's Space in the middle
-                // of the restore, and every app after it is read from the wrong
-                // Space. Measured: activating Outlook, whose windows were all on
-                // another Space, took the display there, and TextEdit's window list
-                // fell from three to its two minimised windows; a restore that
-                // activated Jorvik Daily News did the same, and TextEdit's visible
-                // window was skipped as one that "no longer exists".
-                //
-                // With that setting off, activation did not bring the Space forward
-                // either, so these apps already ended up held until the user goes
-                // there (see below). This goes to that hold directly. Full-screen
-                // records keep the activation, which is what it was written for.
-                let parkedElsewhere = wins.isEmpty
-                    && !appRecords.contains(where: { $0.isNativeFullScreen || $0.isFullScreenMode })
-                    && WindowManager.isParkedOnAnotherSpace(pid: app.processIdentifier)
-                if parkedElsewhere {
-                    self.log("↪️ '\(bundleID)' is parked on another Space — not activating it", level: .verbose, type: .restore)
-                } else if wins.isEmpty {
-                    // Activate the app and retry — necessary for full-screen Space occupants
-                    app.activate()
-                    for _ in 1...3 {
-                        try? await Task.sleep(nanoseconds: 200_000_000) // 200ms
-                        if AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowListRef) == .success,
-                           let foundWins = windowListRef as? [AXUIElement], !foundWins.isEmpty {
-                            wins = foundWins
-                            break
-                        }
-                    }
-                }
-                
-                if wins.isEmpty {
-                    // Final fallback: kAXChildren (for non-standard apps like VLC)
-                    if AXUIElementCopyAttributeValue(appElement, kAXChildrenAttribute as CFString, &windowListRef) == .success,
-                       let children = windowListRef as? [AXUIElement] {
-                        wins = children.filter { child in
-                            var roleRef: CFTypeRef?
-                            if AXUIElementCopyAttributeValue(child, kAXRoleAttribute as CFString, &roleRef) == .success,
-                               let role = roleRef as? String {
-                                if role == kAXWindowRole { return true }
-                                var subroleRef: CFTypeRef?
-                                if AXUIElementCopyAttributeValue(child, kAXSubroleAttribute as CFString, &subroleRef) == .success,
-                                   let subrole = subroleRef as? String {
-                                    return subrole == kAXStandardWindowSubrole ||
-                                           subrole == kAXFloatingWindowSubrole ||
-                                           subrole == kAXDialogSubrole
-                                }
-                            }
-                            return false
-                        }
-                    }
-                }
-                
-                guard !wins.isEmpty else {
-                    // The retry above is the only lever the synchronous path has
-                    // and it does not work. Activating an app whose windows are
-                    // parked on another Space does not bring that Space forward,
-                    // so the accessibility list stays empty. Measured across ten
-                    // apps in one restore: focus changed, 600ms of retries each,
-                    // every one of them skipped.
-                    //
-                    // The windows are real — the capture found them and the window
-                    // server names the Space each one is on. So rather than drop
-                    // them and still report the layout as restored, hold them and
-                    // put them back when the user next goes to that Space, which
-                    // is when accessibility starts answering.
-                    if liveRecords.contains(where: { $0.windowID.appBundleID == bundleID }) {
-                        deferredBundleIDs.insert(bundleID)
-                        self.log("⏸️ Holding \(appRecords.count) window(s) of '\(bundleID)' — parked on another Space, will restore on the way there",
-                                 level: .moderate, type: .restore)
-                    } else {
-                        self.log("⏭️ Skipping '\(bundleID)' — app has no windows", level: .verbose, type: .restore)
-                    }
-                    continue
-                }
-                
-                var unclaimed = wins
-                var matchedTargetsForApp: [ResolvedTarget] = []
-                
-                func getTitle(of el: AXUIElement) -> String {
-                    var tv: CFTypeRef?
-                    if AXUIElementCopyAttributeValue(el, kAXTitleAttribute as CFString, &tv) == .success,
-                       let t = tv as? String {
-                        return t
-                    }
-                    return ""
-                }
-
-                func makeResolvedTarget(record: WindowRecord,
-                                        element: AXUIElement,
-                                        targetFrame: CGRect) -> ResolvedTarget {
-                    let elementCGWindowID = WindowManager.windowNumber(of: element)
-                    let isGenericTemplate = record.cgWindowID == nil
-                        && record.windowID.windowTitle.isEmpty
-                        && record.windowID.appWindowIndex == 0
-                    let title = getTitle(of: element)
-                    let liveRecord: WindowRecord?
-                    if let elementCGWindowID {
-                        liveRecord = liveRecords.first { $0.cgWindowID == elementCGWindowID }
-                    } else if !title.isEmpty {
-                        liveRecord = liveRecords.first {
-                            $0.windowID.appBundleID == record.windowID.appBundleID
-                                && $0.windowID.windowTitle == title
-                        }
-                    } else if isGenericTemplate {
-                        // Do not borrow the first window's full-screen state
-                        // for every broadcast target. restoreViaAX reads this
-                        // target's own AX state when identity is unavailable.
-                        liveRecord = nil
-                    } else {
-                        liveRecord = liveRecords.first {
-                            $0.windowID.appBundleID == record.windowID.appBundleID
-                                && $0.windowID.appWindowIndex == record.windowID.appWindowIndex
-                        }
-                    }
-
-                    var targetRecord = record
-                    if let liveRecord {
-                        targetRecord = WindowRecord(
-                            id: record.id,
-                            windowID: liveRecord.windowID,
-                            cgWindowID: liveRecord.cgWindowID,
-                            globalFrame: record.globalFrame,
-                            screenKey: record.screenKey,
-                            screenFrame: record.screenFrame,
-                            screenName: record.screenName,
-                            savedAt: record.savedAt,
-                            zIndex: liveRecord.zIndex,
-                            isFullScreenMode: record.isFullScreenMode,
-                            isNativeFullScreen: record.isNativeFullScreen
-                        )
-                    } else if let elementCGWindowID {
-                        targetRecord.cgWindowID = elementCGWindowID
-                    } else if isGenericTemplate, !title.isEmpty {
-                        targetRecord = WindowRecord(
-                            id: record.id,
-                            windowID: WindowID(appBundleID: record.windowID.appBundleID,
-                                               appName: record.windowID.appName,
-                                               windowTitle: title,
-                                               appWindowIndex: record.windowID.appWindowIndex),
-                            cgWindowID: nil,
-                            globalFrame: record.globalFrame,
-                            screenKey: record.screenKey,
-                            screenFrame: record.screenFrame,
-                            screenName: record.screenName,
-                            savedAt: record.savedAt,
-                            zIndex: record.zIndex,
-                            isFullScreenMode: record.isFullScreenMode,
-                            isNativeFullScreen: record.isNativeFullScreen
-                        )
-                    }
-
-                    return ResolvedTarget(record: targetRecord,
-                                          element: element,
-                                          targetFrame: targetFrame,
-                                          liveRecord: liveRecord)
-                }
-
-                /// How badly a window's size fits a record's: 0 is a perfect fit.
-                /// Pass 0 uses it as a guard and Pass 3 matches on it.
-                func matchScore(_ rec: WindowRecord, _ el: AXUIElement) -> CGFloat? {
-                    guard let frame = self.getCurrentFrame(of: el) else { return nil }
-                    let targetSize = rec.globalFrame.size
-                    let targetAspect = targetSize.width / max(targetSize.height, 1)
-                    let elAspect = frame.width / max(frame.height, 1)
-                    let aspectDiff = abs(elAspect - targetAspect)
-                    let targetArea = targetSize.width * targetSize.height
-                    let elArea = frame.width * frame.height
-                    let areaDiff = abs(elArea - targetArea) / max(targetArea, 1)
-                    return aspectDiff * 2.0 + areaDiff
-                }
-
-                // Pass 0: the window's own CGWindowID, which every record captures.
-                //
-                // Without it, windows with no title fall to size (Pass 3) and then to
-                // list order (Pass 4), and windows of one app are often the same size.
-                // Measured with three untitled 1239x689 TextEdit windows, two of them
-                // minimised: every size score was equal, the first record paired with
-                // the first window in the list, and the visible window was moved to
-                // the first window's saved frame.
-                //
-                // A CGWindowID is unique while the window server runs and starts again
-                // after it restarts, so a record saved before a restart can carry the
-                // ID of an unrelated window. An ID match is taken only when that window
-                // fits the record at least as well as any other window of the app. A
-                // reused ID on a window of another size is refused and matching carries
-                // on as before; one on a window of the same size picks a window the
-                // size pass could equally have picked.
-                for rec in appRecords {
-                    guard let cgid = rec.cgWindowID,
-                          let idx = unclaimed.firstIndex(where: { WindowManager.windowNumber(of: $0) == cgid })
-                    else { continue }
-                    let element = unclaimed[idx]
-                    if let own = matchScore(rec, element),
-                       let best = unclaimed.compactMap({ matchScore(rec, $0) }).min(),
-                       own > best {
-                        continue
-                    }
-                    unclaimed.remove(at: idx)
-                    let target = self.calculateTargetFrame(for: rec)
-                    matchedTargetsForApp.append(makeResolvedTarget(record: rec, element: element, targetFrame: target))
-                }
-
-                // Pass 1: Exact title match
-                for rec in appRecords {
-                    if matchedTargetsForApp.contains(where: { $0.record.id == rec.id }) { continue }
-                    guard !rec.windowID.windowTitle.isEmpty else { continue }
-                    if let idx = unclaimed.firstIndex(where: { getTitle(of: $0) == rec.windowID.windowTitle }) {
-                        let element = unclaimed.remove(at: idx)
-                        let target = self.calculateTargetFrame(for: rec)
-                        matchedTargetsForApp.append(makeResolvedTarget(record: rec, element: element, targetFrame: target))
-                    }
-                }
-                
-                // Pass 2: Fuzzy title match
-                for rec in appRecords {
-                    if matchedTargetsForApp.contains(where: { $0.record.id == rec.id }) { continue }
-                    guard !rec.windowID.windowTitle.isEmpty else { continue }
-                    
-                    let targetTitle = rec.windowID.windowTitle
-                    if let idx = unclaimed.firstIndex(where: {
-                        let t = getTitle(of: $0)
-                        return t.contains(targetTitle) || targetTitle.contains(t)
-                    }) {
-                        let element = unclaimed.remove(at: idx)
-                        let target = self.calculateTargetFrame(for: rec)
-                        matchedTargetsForApp.append(makeResolvedTarget(record: rec, element: element, targetFrame: target))
-                    }
-                }
-                
-                // Pass 3: Match remaining windows using size and aspect ratio similarity
-                // (extremely robust for apps like VLC with multi-window layouts).
-                //
-                // Scored across every (record, window) pair and assigned best-first, rather
-                // than walking the records in order and giving each one the pick of what is
-                // left. The two agree whenever there are at least as many windows as records.
-                // They disagree when windows are scarce, and then the in-order version hands
-                // the last window to whichever record it reaches first however badly that
-                // record fits. Measured on a real desk: three saved Sequel Ace records
-                // (735x428, 2460x1381, 1928x944) against one reachable 2460x1381 window,
-                // scoring 9.927, 0.000 and 1.389. In order, the 735x428 record takes it and
-                // squashes a full-height window to a third of its width. Best-first gives it
-                // to the record that describes it, which accessibility then reports as
-                // already in place.
-                let unmatchedRecords = appRecords.filter { rec in
-                    !matchedTargetsForApp.contains(where: { $0.record.id == rec.id })
-                }
-
-                var scoredPairs: [(recordIndex: Int, element: AXUIElement, score: CGFloat)] = []
-                for (recordIndex, rec) in unmatchedRecords.enumerated() {
-                    for el in unclaimed {
-                        if let score = matchScore(rec, el) {
-                            scoredPairs.append((recordIndex, el, score))
-                        }
-                    }
-                }
-                scoredPairs.sort { $0.score < $1.score }
-
-                var claimedRecordIndices = Set<Int>()
-                for pair in scoredPairs {
-                    guard !claimedRecordIndices.contains(pair.recordIndex) else { continue }
-                    guard let idx = unclaimed.firstIndex(where: { CFEqual($0, pair.element) }) else { continue }
-                    let element = unclaimed.remove(at: idx)
-                    let rec = unmatchedRecords[pair.recordIndex]
-                    claimedRecordIndices.insert(pair.recordIndex)
-                    let target = self.calculateTargetFrame(for: rec)
-                    matchedTargetsForApp.append(makeResolvedTarget(record: rec, element: element, targetFrame: target))
-                }
-
-                // Pass 4: Fallback index match for any remaining unmatched records
-                let remainingRecords = appRecords.filter { rec in
-                    !matchedTargetsForApp.contains(where: { $0.record.id == rec.id })
-                }
-                let sortedRemaining = remainingRecords.sorted(by: { $0.windowID.appWindowIndex < $1.windowID.appWindowIndex })
-                var recordsWithNoWindow = 0
-                for rec in sortedRemaining {
-                    // An UNCLAIMED window only. Passes 1 to 3 hand out windows by removing
-                    // them from `unclaimed`; this pass used to fall back to `wins.first`
-                    // once that ran dry, which is a window one of those passes has already
-                    // taken. Two records then carried the same AX element into
-                    // `resolvedTargets`, and the verify-and-retry loop wrote both of their
-                    // frames to that one window, alternating until it gave up. Measured on
-                    // a two-record, one-window application: 17 writes over 3.5s, the window
-                    // visibly flickering, and the pass reporting `Restored 2 window(s)`.
-                    //
-                    // An empty `unclaimed` means every live window already has an owner, so
-                    // this record describes a window that has closed. `appWindowIndex` is a
-                    // position rather than an identity, so such a record outlives the window
-                    // it named. There is no right window to move, and moving the wrong one
-                    // is worse than moving none.
-                    guard !unclaimed.isEmpty else {
-                        recordsWithNoWindow += 1
-                        recordsWithoutAWindow.insert(rec.id)
-                        continue
-                    }
-                    let element = unclaimed.removeFirst()
-                    let target = self.calculateTargetFrame(for: rec)
-                    matchedTargetsForApp.append(makeResolvedTarget(record: rec, element: element, targetFrame: target))
-                }
-                if recordsWithNoWindow > 0 {
-                    // Said out loud rather than dropped silently: this is the state that
-                    // used to produce the flicker, and nothing else in the log names it.
-                    self.log("↩️ '\(bundleID)': skipped \(recordsWithNoWindow) saved window(s) that no longer exist — \(wins.count) live window(s) for \(appRecords.count) record(s)",
-                             level: .moderate, type: .restore)
-                }
-
-                // Hold what is not displayed. Matched first and filtered second, so
-                // a minimised window still claims its own record and the visible
-                // ones keep theirs; dropping it before matching would hand its
-                // record to a window it does not describe.
-                let appHidden = app.isHidden
-                var minimisedHere: [AXUIElement] = []
-                matchedTargetsForApp.removeAll { target in
-                    let minimised = WindowManager.isMinimised(target.element)
-                    guard appHidden || minimised else { return false }
-                    if minimised { minimisedHere.append(target.element) }
-                    recordsHeldUntilShown.insert(target.record.id)
-                    return true
-                }
-                // Nor are extra windows broadcast to the template position while
-                // they are out of sight.
-                unclaimed.removeAll { appHidden || WindowManager.isMinimised($0) }
-                if appHidden || !minimisedHere.isEmpty {
-                    heldUntilShownByApp[bundleID] = HeldUntilShown(minimisedWindows: minimisedHere, appWasHidden: appHidden)
-                    let why = appHidden ? "the app is hidden" : "\(minimisedHere.count) minimised"
-                    self.log("⏸️ Holding window(s) of '\(bundleID)' — \(why); will restore when shown",
-                             level: .moderate, type: .restore)
-                }
-
-                // Broadcast mode: if there are extra open AX windows that weren't claimed by saved records,
-                // apply the template target frame (e.g. from appRecords.first) to every extra window.
-                // This stacks all open windows at the saved position so the user can drag them apart.
-                if let templateRecord = appRecords.first {
-                    let target = self.calculateTargetFrame(for: templateRecord)
-                    for extraWin in unclaimed {
-                        matchedTargetsForApp.append(makeResolvedTarget(record: templateRecord,
-                                                                       element: extraWin,
-                                                                       targetFrame: target))
-                    }
-                    unclaimed.removeAll()
-                }
-
-                resolvedTargets.append(contentsOf: matchedTargetsForApp)
-            }
-
             // Pre-check if single-app windows were already in place before restoration.
-            // Compares the app's live frame against the TRUE remembered target (from automaticRestoreSnapshot
-            // which now correctly skips the live latest entry for app launches, so this check is reliable
-            // even on app launch — if the app genuinely opened at its remembered position, this is true).
             let wasAlreadyInPlace: Bool = {
                 guard specificAppBundleID != nil, !records.isEmpty else { return false }
                 var claimedLiveIDs = Set<UUID>()
@@ -5577,7 +5998,7 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
                         $0.windowID.appBundleID == record.windowID.appBundleID && !claimedLiveIDs.contains($0.id)
                     }
                     guard !appLive.isEmpty else { return false }
-                    
+
                     let matchingLR: WindowRecord?
                     if let targetCGID = record.cgWindowID, let match = appLive.first(where: { $0.cgWindowID == targetCGID }) {
                         matchingLR = match
@@ -5591,25 +6012,23 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
                     } else {
                         return false
                     }
-                    
+
                     guard let lr = matchingLR else { return false }
                     claimedLiveIDs.insert(lr.id)
-                    
+
                     let wantsFS = record.isNativeFullScreen || record.isFullScreenMode
                     let liveFS = lr.isNativeFullScreen || lr.isFullScreenMode
                     if wantsFS != liveFS {
                         return false
                     }
-                    
+
                     if wantsFS {
-                        // Both are full screen: verify monitor match
                         let sameScreen = lr.screenName == record.screenName ||
                             (lr.screenFrame != nil && record.screenFrame != nil &&
                              abs(lr.screenFrame!.origin.x - record.screenFrame!.origin.x) < 5 &&
                              abs(lr.screenFrame!.origin.y - record.screenFrame!.origin.y) < 5)
                         if !sameScreen { return false }
                     } else {
-                        // Both are normal windows: verify coordinate match
                         let target = self.calculateTargetFrame(for: record)
                         let tol: CGFloat = 2.0
                         let close = abs(lr.globalFrame.origin.x - target.origin.x) <= tol &&
@@ -5622,15 +6041,42 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
                 return true
             }()
 
-            // ---------- Sequential Restoration ----------
+            func recordResolutionOutcome(_ outcome: AppResolutionOutcome, for bundleID: String) {
+                resolvedTargets.append(contentsOf: outcome.targets)
+                if outcome.deferred {
+                    deferredBundleIDs.insert(bundleID)
+                }
+                recordsWithoutAWindow.formUnion(outcome.recordsWithoutAWindow)
+                recordsHeldUntilShown.formUnion(outcome.recordsHeldUntilShown)
+                if let appHeld = outcome.heldUntilShown {
+                    if let existingHeld = heldUntilShownByApp[bundleID] {
+                        heldUntilShownByApp[bundleID] = HeldUntilShown(
+                            minimisedWindows: existingHeld.minimisedWindows + appHeld.minimisedWindows,
+                            appWasHidden: existingHeld.appWasHidden || appHeld.appWasHidden
+                        )
+                    } else {
+                        heldUntilShownByApp[bundleID] = appHeld
+                    }
+                }
+            }
+
             var restoredCount = 0
             var didModifyAnyWindow = false
 
             // 1. Restore our own windows (RememberMyWindows)
             let ownRecords = records.filter { $0.windowID.appBundleID == Bundle.main.bundleIdentifier || $0.windowID.appBundleID == ownProcessName }
             for record in ownRecords {
+                if let displayRestoreToken,
+                   !self.validateDisplayRestore(displayRestoreToken, stage: "own window placement") {
+                    return
+                }
                 let target = self.calculateTargetFrame(for: record)
                 let success = await MainActor.run { [weak self] in
+                    guard let self else { return false }
+                    if let displayRestoreToken,
+                       !self.validateDisplayRestore(displayRestoreToken, stage: "inside own window placement") {
+                        return false
+                    }
                     if let win = NSApplication.shared.windows.first(where: { $0.title == record.windowID.windowTitle }) {
                         if abs(win.frame.origin.x - target.origin.x) > 2 ||
                            abs(win.frame.origin.y - target.origin.y) > 2 ||
@@ -5643,80 +6089,269 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
                                 win.setFrame(target, display: true)
                             }
                         }
-                        self?.log("✅ Own window '\(record.windowID.windowTitle)' restored", level: .verbose)
+                        self.log("✅ Own window '\(record.windowID.windowTitle)' restored", level: .verbose)
                         return true
                     }
                     return false
+                }
+                if let displayRestoreToken,
+                   !self.validateDisplayRestore(displayRestoreToken, stage: "after own window placement") {
+                    return
                 }
                 if success {
                     restoredCount += 1
                 }
             }
 
-            // 2. Restore all resolved external window targets (every window of every app)
-            for targetItem in resolvedTargets {
-                guard self.displayChangeGeneration == generationAtStart else {
-                    self.log("⏹️ Abandoning the restore of '\(snapshot.name)' — the displays changed while it was placing windows", level: .moderate, type: .restore)
-                    return
-                }
-                let record = targetItem.record
-                let appName = record.windowID.appBundleID
-                let target = targetItem.targetFrame
-
-                // Skip if app is not running
-                if !updatedRunningApps.values.contains(where: { $0.bundleIdentifier == appName || $0.localizedName == appName }) {
-                    continue
+            if specificAppBundleID == nil {
+                // ---------- Full Restore: Pre-Phase Desktop Switch & 3-Phase Execution ----------
+                // If started while inside a full-screen Space, return to Desktop first so Phase 1
+                // can resolve and place all desktop windows cleanly.
+                if !WindowSpaces.isCurrentSpaceDesktop() {
+                    await self.ensureFocusedOnDesktopSpaceIfNeeded()
+                    liveRecords = self.captureAllWindows(for: ScreenFingerprint.current(), silent: true)
                 }
 
-                // Skip if app is already full-screen on the correct screen in the live layout
-                if (record.isNativeFullScreen || record.isFullScreenMode) {
-                    let liveRecord = targetItem.liveRecord
-                    if let liveRecord = liveRecord, liveRecord.isNativeFullScreen || liveRecord.isFullScreenMode {
-                        let sameScreen = liveRecord.screenName == record.screenName ||
-                                         (liveRecord.screenFrame != nil && record.screenFrame != nil &&
-                                          abs(liveRecord.screenFrame!.origin.x - record.screenFrame!.origin.x) < 5 &&
-                                          abs(liveRecord.screenFrame!.origin.y - record.screenFrame!.origin.y) < 5)
-                        if sameScreen {
-                            self.log("ℹ️ Skipping '\(appName)' — already full-screen on target display", level: .verbose, type: .restore)
-                            continue
+                var phase1Batches: [PhaseAppBatch] = []
+                var phase2Batches: [PhaseAppBatch] = []
+                var phase3Batches: [PhaseAppBatch] = []
+
+                for bundleID in groupedRecords.keys.sorted() {
+                    guard self.displayChangeGeneration == generationAtStart else {
+                        self.log("⏹️ Abandoning the restore of '\(snapshot.name)' — the displays changed while it was partitioning windows", level: .moderate, type: .restore)
+                        return
+                    }
+                    guard let appRecords = groupedRecords[bundleID] else { continue }
+                    guard let app = updatedRunningApps.values.first(where: { $0.bundleIdentifier == bundleID || $0.localizedName == bundleID }) else {
+                        self.log("⏭️ Skipping '\(bundleID)' — app is not running", level: .verbose, type: .restore)
+                        continue
+                    }
+
+                    if self.isAppAlreadyFullScreenOnTargetScreen(appRecords: appRecords, liveRecords: liveRecords) {
+                        self.log("ℹ️ Skipping AX resolution & activation for '\(bundleID)' — already full-screen on target display", level: .verbose, type: .restore)
+                        continue
+                    }
+
+                    let fullScreenRecords = appRecords.filter { $0.isNativeFullScreen || $0.isFullScreenMode }
+                    let normalRecords = appRecords.filter { !$0.isNativeFullScreen && !$0.isFullScreenMode }
+
+                    if !normalRecords.isEmpty {
+                        let appLive = liveRecords.filter { $0.windowID.appBundleID == bundleID }
+                        let currentlyInFullScreenSpace = appLive.contains(where: { $0.isNativeFullScreen })
+                            || WindowManager.isOnFullScreenSpace(pid: app.processIdentifier)
+
+                        if !currentlyInFullScreenSpace {
+                            phase1Batches.append(PhaseAppBatch(
+                                bundleID: bundleID,
+                                app: app,
+                                records: normalRecords,
+                                allowBroadcast: fullScreenRecords.isEmpty
+                            ))
+                        } else if appLive.isEmpty || appLive.allSatisfy({ $0.isNativeFullScreen }) {
+                            phase2Batches.append(PhaseAppBatch(
+                                bundleID: bundleID,
+                                app: app,
+                                records: normalRecords,
+                                allowBroadcast: fullScreenRecords.isEmpty
+                            ))
+                        } else {
+                            var desktopSplit: [WindowRecord] = []
+                            var exitFSSplit: [WindowRecord] = []
+                            for rec in normalRecords {
+                                if self.matchingLiveRecord(for: rec, in: appLive)?.isNativeFullScreen == true {
+                                    exitFSSplit.append(rec)
+                                } else {
+                                    desktopSplit.append(rec)
+                                }
+                            }
+                            if !desktopSplit.isEmpty {
+                                phase1Batches.append(PhaseAppBatch(
+                                    bundleID: bundleID,
+                                    app: app,
+                                    records: desktopSplit,
+                                    allowBroadcast: false
+                                ))
+                            }
+                            if !exitFSSplit.isEmpty {
+                                phase2Batches.append(PhaseAppBatch(
+                                    bundleID: bundleID,
+                                    app: app,
+                                    records: exitFSSplit,
+                                    allowBroadcast: false
+                                ))
+                            }
                         }
                     }
-                }
 
-                self.log("→ Restoring '\(appName)' window", level: .verbose)
-                
-                var success = false
-                var windowModified = false
-                
-                let liveRecord = targetItem.liveRecord
-                let res = await self.restoreViaAX(
-                    win: targetItem.element,
-                    record: record,
-                    targetFrame: target,
-                    primaryScreenH: primaryScreenH,
-                    liveRecord: liveRecord,
-                    animated: animated
-                )
-                success = res.success
-                windowModified = res.didModify
-                
-                if !success {
-                    self.log("⚠️ AX failed or unavailable for '\(appName)', trying AppleScript...", level: .verbose, type: .system)
-                    success = await self.restoreViaOsascript(record: record, targetFrame: target, primaryScreenH: primaryScreenH)
-                    windowModified = true
-                }
-
-                if windowModified {
-                    didModifyAnyWindow = true
-                }
-
-                if success {
-                    restoredCount += 1
-                    if record.isNativeFullScreen {
-                        // Allow macOS Space transition to settle before restoring subsequent windows
-                        try? await Task.sleep(nanoseconds: 800_000_000) // 800ms
+                    if !fullScreenRecords.isEmpty {
+                        phase3Batches.append(PhaseAppBatch(
+                            bundleID: bundleID,
+                            app: app,
+                            records: fullScreenRecords,
+                            allowBroadcast: normalRecords.isEmpty
+                        ))
                     }
                 }
+
+                // Phase 1: Restore dimensions and positions of desktop non-full-screen apps first
+                var desktopPhaseTargets: [ResolvedTarget] = []
+                for batch in phase1Batches {
+                    guard self.displayChangeGeneration == generationAtStart else {
+                        self.log("⏹️ Abandoning the restore of '\(snapshot.name)' — the displays changed during Phase 1", level: .moderate, type: .restore)
+                        return
+                    }
+                    let outcome = await self.resolveTargetsForApp(
+                        bundleID: batch.bundleID,
+                        appRecords: batch.records,
+                        app: batch.app,
+                        liveRecords: liveRecords,
+                        allowActivateWhenEmpty: false,
+                        requireFullScreenAXWindowIfAvailable: false,
+                        allowBroadcastExtraWindows: batch.allowBroadcast
+                    )
+                    recordResolutionOutcome(outcome, for: batch.bundleID)
+                    desktopPhaseTargets.append(contentsOf: outcome.targets)
+                }
+
+                if !desktopPhaseTargets.isEmpty {
+                    let phase1Result = await self.applyResolvedTargets(
+                        desktopPhaseTargets,
+                        snapshotName: snapshot.name,
+                        generationAtStart: generationAtStart,
+                        primaryScreenH: primaryScreenH,
+                        animated: animated,
+                        updatedRunningApps: updatedRunningApps,
+                        displayRestoreToken: displayRestoreToken
+                    )
+                    restoredCount += phase1Result.restoredCount
+                    if phase1Result.didModifyAnyWindow { didModifyAnyWindow = true }
+                    if phase1Result.abandoned { return }
+                }
+
+                // Phase 2: Focus & exit full-screen for opened apps that need to return to Desktop
+                var phase2AppliedTargets: [ResolvedTarget] = []
+                for batch in phase2Batches {
+                    guard self.displayChangeGeneration == generationAtStart else {
+                        self.log("⏹️ Abandoning the restore of '\(snapshot.name)' — the displays changed during Phase 2", level: .moderate, type: .restore)
+                        return
+                    }
+                    let outcome = await self.resolveTargetsForApp(
+                        bundleID: batch.bundleID,
+                        appRecords: batch.records,
+                        app: batch.app,
+                        liveRecords: liveRecords,
+                        allowActivateWhenEmpty: true,
+                        requireFullScreenAXWindowIfAvailable: true,
+                        allowBroadcastExtraWindows: batch.allowBroadcast
+                    )
+                    recordResolutionOutcome(outcome, for: batch.bundleID)
+                    guard !outcome.targets.isEmpty else { continue }
+                    let phase2Result = await self.applyResolvedTargets(
+                        outcome.targets,
+                        snapshotName: snapshot.name,
+                        generationAtStart: generationAtStart,
+                        primaryScreenH: primaryScreenH,
+                        animated: animated,
+                        updatedRunningApps: updatedRunningApps,
+                        displayRestoreToken: displayRestoreToken
+                    )
+                    restoredCount += phase2Result.restoredCount
+                    if phase2Result.didModifyAnyWindow { didModifyAnyWindow = true }
+                    if phase2Result.abandoned { return }
+                    phase2AppliedTargets.append(contentsOf: outcome.targets)
+                }
+
+                // Lock in Desktop placements (including any configured non-full-screen frontmost app)
+                // before Phase 3 transitions Spaces into full-screen.
+                if !phase3Batches.isEmpty && (!desktopPhaseTargets.isEmpty || !phase2AppliedTargets.isEmpty) {
+                    await self.verifyDesktopTargetsBeforeFullScreenEntry(
+                        desktopPhaseTargets + phase2AppliedTargets,
+                        generationAtStart: generationAtStart,
+                        primaryScreenH: primaryScreenH,
+                        displayRestoreToken: displayRestoreToken
+                    )
+                }
+
+                // Phase 3: Focus & restore apps that need to enter full-screen
+                for batch in phase3Batches {
+                    guard self.displayChangeGeneration == generationAtStart else {
+                        self.log("⏹️ Abandoning the restore of '\(snapshot.name)' — the displays changed during Phase 3", level: .moderate, type: .restore)
+                        return
+                    }
+                    let outcome = await self.resolveTargetsForApp(
+                        bundleID: batch.bundleID,
+                        appRecords: batch.records,
+                        app: batch.app,
+                        liveRecords: liveRecords,
+                        allowActivateWhenEmpty: true,
+                        requireFullScreenAXWindowIfAvailable: false,
+                        allowBroadcastExtraWindows: batch.allowBroadcast
+                    )
+                    recordResolutionOutcome(outcome, for: batch.bundleID)
+                    guard !outcome.targets.isEmpty else { continue }
+                    let phase3Result = await self.applyResolvedTargets(
+                        outcome.targets,
+                        snapshotName: snapshot.name,
+                        generationAtStart: generationAtStart,
+                        primaryScreenH: primaryScreenH,
+                        animated: animated,
+                        updatedRunningApps: updatedRunningApps,
+                        displayRestoreToken: displayRestoreToken
+                    )
+                    restoredCount += phase3Result.restoredCount
+                    if phase3Result.didModifyAnyWindow { didModifyAnyWindow = true }
+                    if phase3Result.abandoned { return }
+                }
+            } else {
+                // ---------- Single-App Restore: Non-Full-Screen First, Then Full-Screen ----------
+                for bundleID in groupedRecords.keys.sorted() {
+                    guard self.displayChangeGeneration == generationAtStart else {
+                        self.log("⏹️ Abandoning the restore of '\(snapshot.name)' — the displays changed while it was resolving windows", level: .moderate, type: .restore)
+                        return
+                    }
+                    guard let appRecords = groupedRecords[bundleID] else { continue }
+                    guard let app = updatedRunningApps.values.first(where: { $0.bundleIdentifier == bundleID || $0.localizedName == bundleID }) else {
+                        self.log("⏭️ Skipping '\(bundleID)' — app is not running", level: .verbose, type: .restore)
+                        continue
+                    }
+                    if self.isAppAlreadyFullScreenOnTargetScreen(appRecords: appRecords, liveRecords: liveRecords) {
+                        self.log("ℹ️ Skipping AX resolution & activation for '\(bundleID)' — already full-screen on target display", level: .verbose, type: .restore)
+                        continue
+                    }
+                    let sortedRecords = appRecords.sorted { lhs, rhs in
+                        let lhsFS = lhs.isNativeFullScreen || lhs.isFullScreenMode
+                        let rhsFS = rhs.isNativeFullScreen || rhs.isFullScreenMode
+                        return !lhsFS && rhsFS
+                    }
+                    let outcome = await self.resolveTargetsForApp(
+                        bundleID: bundleID,
+                        appRecords: sortedRecords,
+                        app: app,
+                        liveRecords: liveRecords,
+                        allowActivateWhenEmpty: true,
+                        requireFullScreenAXWindowIfAvailable: false,
+                        allowBroadcastExtraWindows: true
+                    )
+                    recordResolutionOutcome(outcome, for: bundleID)
+                }
+
+                let orderedSingleTargets = resolvedTargets.sorted { lhs, rhs in
+                    let lhsFS = lhs.record.isNativeFullScreen || lhs.record.isFullScreenMode
+                    let rhsFS = rhs.record.isNativeFullScreen || rhs.record.isFullScreenMode
+                    return !lhsFS && rhsFS
+                }
+                let singleResult = await self.applyResolvedTargets(
+                    orderedSingleTargets,
+                    snapshotName: snapshot.name,
+                    generationAtStart: generationAtStart,
+                    primaryScreenH: primaryScreenH,
+                    animated: animated,
+                    updatedRunningApps: updatedRunningApps,
+                    displayRestoreToken: displayRestoreToken
+                )
+                restoredCount += singleResult.restoredCount
+                if singleResult.didModifyAnyWindow { didModifyAnyWindow = true }
+                if singleResult.abandoned { return }
             }
 
             // Build status-aware detail lines: ✓ = restored, ✗ = app was not
@@ -6257,6 +6892,7 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
                     }
 
                     if !isAppLaunch {
+                        didScheduleSettlingReset = true
                         let fp = ScreenFingerprint.current()
                         let settled = self.captureAllWindows(for: fp, silent: true)
                         self.liveRecords = settled
@@ -6297,6 +6933,10 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
                 while Date() < verificationDeadline && verificationAttempt < 15 {
                     verificationAttempt += 1
                     try? await Task.sleep(nanoseconds: 80_000_000) // 80ms
+                    if let displayRestoreToken,
+                       !self.validateDisplayRestore(displayRestoreToken, stage: "single-app restore verification") {
+                        return
+                    }
 
                     let mismatchedTargets = targetTargets.filter { !isTargetInPlace($0) }
 
@@ -6323,6 +6963,10 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
                     )
 
                     for targetItem in mismatchedTargets {
+                        if let displayRestoreToken,
+                           !self.validateDisplayRestore(displayRestoreToken, stage: "single-app restore correction") {
+                            return
+                        }
                         let targetFrame = targetItem.targetFrame
                         let liveRecord = targetItem.liveRecord
                         _ = await self.restoreViaAX(
@@ -6331,8 +6975,13 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
                             targetFrame: targetFrame,
                             primaryScreenH: primaryScreenH,
                             liveRecord: liveRecord,
-                            animated: false
+                            animated: false,
+                            displayRestoreToken: displayRestoreToken
                         )
+                        if let displayRestoreToken,
+                           !self.validateDisplayRestore(displayRestoreToken, stage: "after single-app restore correction") {
+                            return
+                        }
                     }
                 }
 
@@ -6399,6 +7048,7 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
                 }
 
                 if !isAppLaunch {
+                    didScheduleSettlingReset = true
                     let fp = ScreenFingerprint.current()
                     let settled = self.captureAllWindows(for: fp, silent: true)
                     self.liveRecords = settled
@@ -6516,9 +7166,20 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
         targetFrame: CGRect,
         primaryScreenH: CGFloat,
         liveRecord: WindowRecord?,
-        animated: Bool = true
+        animated: Bool = true,
+        displayRestoreToken: DisplayRestoreToken? = nil
     ) async -> (success: Bool, didModify: Bool) {
         let appName = record.windowID.appBundleID
+        var didModify = false
+
+        func displayRestoreIsCurrent(_ stage: String) -> Bool {
+            guard let displayRestoreToken else { return true }
+            return validateDisplayRestore(displayRestoreToken, stage: stage)
+        }
+
+        guard displayRestoreIsCurrent("AX restore entry") else {
+            return (success: false, didModify: false)
+        }
 
         // CG/AX coords: origin = top-left of primary screen
         let axX = targetFrame.origin.x
@@ -6544,8 +7205,6 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
            let fsVal = fsRef as? Bool {
             isAlreadyFullScreen = fsVal
         }
-
-        var didModify = false
 
         let wantsFullScreen = record.isNativeFullScreen || record.isFullScreenMode
         let isLiveFS = (liveRecord?.isNativeFullScreen ?? false) || (liveRecord?.isFullScreenMode ?? false)
@@ -6605,6 +7264,9 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
         // target layout wants full-screen but window is currently on a DIFFERENT monitor -> exit full screen first
         if currentlyFullScreen && (!wantsFullScreen || needsScreenChangeForFullScreen) {
             log("ℹ️ Restore: '\(appName)' → exiting Full Screen first to change screens or layout", level: .verbose, type: .restore)
+            guard displayRestoreIsCurrent("before exiting full screen") else {
+                return (success: false, didModify: didModify)
+            }
             _ = AXUIElementSetAttributeValue(win, "AXFullScreen" as CFString, kCFBooleanFalse)
             didModify = true
             
@@ -6613,6 +7275,9 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
             for _ in 1...5 {
                 for _ in 1...10 { // 100ms wait per attempt
                     try? await Task.sleep(nanoseconds: 10_000_000) // 10ms
+                    guard displayRestoreIsCurrent("while exiting full screen") else {
+                        return (success: false, didModify: didModify)
+                    }
                     var fsCheckRef: CFTypeRef?
                     if AXUIElementCopyAttributeValue(win, "AXFullScreen" as CFString, &fsCheckRef) == .success,
                        let val = fsCheckRef as? Bool, !val {
@@ -6622,18 +7287,35 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
                 }
                 if exited { break }
                 // Re-send exit command in case it was ignored or missed during space transitions
+                guard displayRestoreIsCurrent("retrying full-screen exit") else {
+                    return (success: false, didModify: didModify)
+                }
                 _ = AXUIElementSetAttributeValue(win, "AXFullScreen" as CFString, kCFBooleanFalse)
             }
             
             if exited {
                 try? await Task.sleep(nanoseconds: 800_000_000) // 800ms settle delay
+                guard displayRestoreIsCurrent("after full-screen exit settle") else {
+                    return (success: false, didModify: didModify)
+                }
+                for _ in 1...12 {
+                    if WindowSpaces.isCurrentSpaceDesktop() { break }
+                    try? await Task.sleep(nanoseconds: 50_000_000) // 50ms
+                    guard displayRestoreIsCurrent("waiting for Desktop after full-screen exit") else {
+                        return (success: false, didModify: didModify)
+                    }
+                }
             } else {
                 log("⚠️ Restore: '\(appName)' failed to exit full screen programmatically", level: .moderate, type: .restore)
             }
 
             // Re-resolve the AXUIElement to ensure the reference is fresh and valid after the space transition
             let runningAppsArray = Array(NSWorkspace.shared.runningApplications)
-            if let freshWin = await self.resolveAXWindow(for: record, runningApps: runningAppsArray) {
+            let freshWin = await self.resolveAXWindow(for: record, runningApps: runningAppsArray)
+            guard displayRestoreIsCurrent("after re-resolving window") else {
+                return (success: false, didModify: didModify)
+            }
+            if let freshWin {
                 activeWin = freshWin
                 log("🔄 Re-resolved fresh AXUIElement for '\(appName)' after exiting Full Screen", level: .verbose, type: .restore)
             }
@@ -6646,15 +7328,24 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
             // 1. Move window to the target screen
             var pos = CGPoint(x: axX, y: axY)
             if let v = AXValueCreate(.cgPoint, &pos) {
+                guard displayRestoreIsCurrent("moving full-screen window to target display") else {
+                    return (success: false, didModify: didModify)
+                }
                 _ = AXUIElementSetAttributeValue(activeWin, kAXPositionAttribute as CFString, v)
             }
             
             // 2. Set size to fill screen bounds on the destination screen FIRST
             var sz = CGSize(width: axW, height: axH)
             if let v = AXValueCreate(.cgSize, &sz) {
+                guard displayRestoreIsCurrent("sizing full-screen window on target display") else {
+                    return (success: false, didModify: didModify)
+                }
                 _ = AXUIElementSetAttributeValue(activeWin, kAXSizeAttribute as CFString, v)
             }
             if let v = AXValueCreate(.cgPoint, &pos) {
+                guard displayRestoreIsCurrent("confirming full-screen window position") else {
+                    return (success: false, didModify: didModify)
+                }
                 _ = AXUIElementSetAttributeValue(activeWin, kAXPositionAttribute as CFString, v)
             }
 
@@ -6665,16 +7356,25 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
                     break
                 }
                 try? await Task.sleep(nanoseconds: 20_000_000)
+                guard displayRestoreIsCurrent("waiting for full-screen window placement") else {
+                    return (success: false, didModify: didModify)
+                }
             }
 
             // 4. Trigger native full screen if native full-screen is requested
             if record.isNativeFullScreen {
                 let runningAppsArray = NSWorkspace.shared.runningApplications
                 if let targetApp = runningAppsArray.first(where: { $0.bundleIdentifier == appName || $0.localizedName == appName }) {
+                    guard displayRestoreIsCurrent("activating full-screen app") else {
+                        return (success: false, didModify: didModify)
+                    }
                     targetApp.activate()
                 }
                 try? await Task.sleep(nanoseconds: 100_000_000) // 100ms settle
 
+                guard displayRestoreIsCurrent("entering full screen") else {
+                    return (success: false, didModify: didModify)
+                }
                 let fsErr = AXUIElementSetAttributeValue(activeWin, "AXFullScreen" as CFString, kCFBooleanTrue)
                 if fsErr == .success {
                     log("✅ Restore: '\(appName)' → entering Full Screen on target display", level: .verbose, type: .restore)
@@ -6724,15 +7424,24 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
             let maxAllowedH = min(axH, (targetScreen?.visibleFrame.height ?? axH))
             var preShrinkSize = CGSize(width: maxAllowedW, height: maxAllowedH)
             if let v = AXValueCreate(.cgSize, &preShrinkSize) {
+                guard displayRestoreIsCurrent("pre-shrinking window for target display") else {
+                    return (success: false, didModify: didModify)
+                }
                 _ = AXUIElementSetAttributeValue(activeWin, kAXSizeAttribute as CFString, v)
             }
             // Move to target position
             if let v = AXValueCreate(.cgPoint, &targetPos) {
+                guard displayRestoreIsCurrent("moving window to target display") else {
+                    return (success: false, didModify: didModify)
+                }
                 let e = AXUIElementSetAttributeValue(activeWin, kAXPositionAttribute as CFString, v)
                 if e != .success { log("AX ⚠️ '\(appName)' set-position error \(e.rawValue)", level: .verbose) }
             }
             // Apply exact target size
             if let v = AXValueCreate(.cgSize, &targetSize) {
+                guard displayRestoreIsCurrent("sizing window on target display") else {
+                    return (success: false, didModify: didModify)
+                }
                 let e = AXUIElementSetAttributeValue(activeWin, kAXSizeAttribute as CFString, v)
                 if e != .success { log("AX ⚠️ '\(appName)' set-size error \(e.rawValue)", level: .verbose) }
             }
@@ -6740,11 +7449,17 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
             // Same monitor or moving to larger monitor: Position FIRST, then Size!
             // Move to target position
             if let v = AXValueCreate(.cgPoint, &targetPos) {
+                guard displayRestoreIsCurrent("moving window to saved position") else {
+                    return (success: false, didModify: didModify)
+                }
                 let e = AXUIElementSetAttributeValue(activeWin, kAXPositionAttribute as CFString, v)
                 if e != .success { log("AX ⚠️ '\(appName)' set-position error \(e.rawValue)", level: .verbose) }
             }
             // Apply exact target size
             if let v = AXValueCreate(.cgSize, &targetSize) {
+                guard displayRestoreIsCurrent("sizing window at saved position") else {
+                    return (success: false, didModify: didModify)
+                }
                 let e = AXUIElementSetAttributeValue(activeWin, kAXSizeAttribute as CFString, v)
                 if e != .success { log("AX ⚠️ '\(appName)' set-size error \(e.rawValue)", level: .verbose) }
             }
@@ -6753,15 +7468,24 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
         // Double-check verification loop (up to 3 passes)
         for _ in 1...3 {
             try? await Task.sleep(nanoseconds: 30_000_000) // 30ms
+            guard displayRestoreIsCurrent("verifying window placement") else {
+                return (success: false, didModify: didModify)
+            }
             if let current = getCurrentFrame(of: activeWin) {
                 if isFrameClose(to: axTargetFrame, current: current, tolerance: 2.0) {
                     break
                 }
                 // Discrepancy detected: re-apply position & size
                 if let v = AXValueCreate(.cgPoint, &targetPos) {
+                    guard displayRestoreIsCurrent("correcting window position") else {
+                        return (success: false, didModify: didModify)
+                    }
                     _ = AXUIElementSetAttributeValue(activeWin, kAXPositionAttribute as CFString, v)
                 }
                 if let v = AXValueCreate(.cgSize, &targetSize) {
+                    guard displayRestoreIsCurrent("correcting window size") else {
+                        return (success: false, didModify: didModify)
+                    }
                     _ = AXUIElementSetAttributeValue(activeWin, kAXSizeAttribute as CFString, v)
                 }
             }
@@ -6968,11 +7692,13 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
                                                            readableScreenKey: fingerprint.readableName)
                     }
                     let layoutChanged = self.liveLayoutChanged(from: self.liveRecords, to: result.records)
-                    if layoutChanged && !self.isFocusedOnNonDesktopSpace {
+                    if layoutChanged && !self.isRestoreInFlight && !self.isFocusedOnNonDesktopSpace {
                         self.liveRecords = result.records
                     }
-                    for record in result.records {
-                        self.lastKnownWindows[record.windowID] = (record.globalFrame, record.id)
+                    if !self.isRestoreInFlight {
+                        for record in result.records {
+                            self.lastKnownWindows[record.windowID] = (record.globalFrame, record.id)
+                        }
                     }
 
                     self.markWindowServerReady()
@@ -6981,20 +7707,17 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
                     }
                     self.triggerLaunchRestoreIfNeeded()
 
-                    if layoutChanged && self.store.autoSaveEnabled
-                        && !self.isHandlingDisplayChange
-                        && !self.isHandlingSpaceChange
-                        && !self.isFocusedOnNonDesktopSpace
-                        && !self.isSettlingContestedWindows
-                        && !self.isSettlingRestoredLayout
-                        && !self.isRestoreInFlight
-                        && !self.isOverviewActive
-                        && !self.coordinatedShrinkDetector.isActive {
-                        self.autoSaveStore?.record(
-                            records: self.holdingHeldWindows(result.records, screenKey: fingerprint.key),
-                            screenKey: fingerprint.key,
-                            readableScreenKey: fingerprint.readableName
-                        )
+                    if layoutChanged && self.store.autoSaveEnabled {
+                        if let suppressionReason = self.currentAutoSaveSuppressionReason() {
+                            self.logAutoSaveSuppressionIfNeeded(suppressionReason)
+                        } else {
+                            self.lastAutoSaveSuppressionReason = nil
+                            self.autoSaveStore?.record(
+                                records: self.holdingHeldWindows(result.records, screenKey: fingerprint.key),
+                                screenKey: fingerprint.key,
+                                readableScreenKey: fingerprint.readableName
+                            )
+                        }
                     }
                 }
             }
@@ -7048,11 +7771,19 @@ final class WindowManager: NSObject, ObservableObject, CLLocationManagerDelegate
                                                   cgWindowID: cgWindowID)
                     }
                     if windowDestroyed {
-                        // A destroyed AX element may no longer answer for its
-                        // PID; its window ID/title can still identify the record.
-                        manager.noteWindowDestroyed(processID: hasProcessID ? processID : nil,
-                                                    cgWindowID: cgWindowID,
-                                                    title: title)
+                        var roleRef: CFTypeRef?
+                        let isNonWindowElement: Bool = {
+                            guard AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleRef) == .success,
+                                  let role = roleRef as? String else { return false }
+                            return role != kAXWindowRole
+                        }()
+                        if !isNonWindowElement {
+                            // A destroyed AX element may no longer answer for its
+                            // PID; its window ID/title can still identify the record.
+                            manager.noteWindowDestroyed(processID: hasProcessID ? processID : nil,
+                                                        cgWindowID: cgWindowID,
+                                                        title: title)
+                        }
                     }
                     manager.scheduleAXEventFlush(delay: 0,
                                                  urgent: windowLifecycleEvent,

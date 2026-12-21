@@ -158,6 +158,7 @@ enum AutoLayoutCaptureIndicator: Equatable {
     case sameWindowCount
     case addedWindows(Int)
     case history
+    case unchanged
     case displayConnected
     case displayDisconnected
 
@@ -173,6 +174,8 @@ enum AutoLayoutCaptureIndicator: Equatable {
             return .systemGreen
         case .history:
             return .systemOrange
+        case .unchanged:
+            return .secondaryLabelColor
         case .displayConnected, .displayDisconnected:
             return .systemPurple
         }
@@ -209,9 +212,9 @@ enum AutoLayoutCaptureIndicator: Equatable {
         if !moved.isEmpty {
             return (.sameWindowCount, moved)
         }
-        // No windows moved or added: windows were closed without movement or baseline capture.
-        // Never classify as .sameWindowCount when no windows moved or were added.
-        return (.history, [])
+        // This capture has an older comparison but no detected addition or movement.
+        // Reserve orange history for the oldest row, which has no comparison at all.
+        return (.unchanged, [])
     }
 
     /// Unmatched windows count as additions only when their app's window count rose
@@ -268,26 +271,40 @@ enum AutoLayoutCaptureIndicator: Equatable {
             recentHistory: recentHistory
         )
 
-        for currentIndex in addedIndices {
-            changedIDs.insert(current[currentIndex].id)
+        if !addedIndices.isEmpty {
+            for currentIndex in addedIndices {
+                changedIDs.insert(current[currentIndex].id)
+            }
+            return changedIDs
         }
+
+        let moved = AutoLayoutCaptureAppIcon.movedApps(
+            current: current,
+            older: older,
+            matches: matches,
+            previousCaptureBeforeOlder: previousCaptureBeforeOlder
+        )
+        let allowedBundles = Set(moved.map(\.bundleID))
+
         for (currentIndex, olderIndex) in matches.olderIndexByCurrentIndex {
-            guard hasGeometryOrFullScreenChange(current[currentIndex], comparedTo: older[olderIndex]) else { continue }
+            let record = current[currentIndex]
+            guard allowedBundles.contains(record.windowID.appBundleID) else { continue }
+            guard hasGeometryOrFullScreenChange(record, comparedTo: older[olderIndex]) else { continue }
             // If full-screen changed, this is a genuine user action — never suppress.
-            let fullScreenChanged = current[currentIndex].isFullScreenMode != older[olderIndex].isFullScreenMode
-                || current[currentIndex].isNativeFullScreen != older[olderIndex].isNativeFullScreen
+            let fullScreenChanged = record.isFullScreenMode != older[olderIndex].isFullScreenMode
+                || record.isNativeFullScreen != older[olderIndex].isNativeFullScreen
             if !fullScreenChanged, let oneStepPrevious = previousCaptureBeforeOlder {
-                if AutoLayoutRecordMatcher.isReturningUnchangedWindow(current[currentIndex], recentHistory: [oneStepPrevious]) {
+                if AutoLayoutRecordMatcher.isReturningUnchangedWindow(record, recentHistory: [oneStepPrevious]) {
                     continue
                 }
             }
-            changedIDs.insert(current[currentIndex].id)
+            changedIDs.insert(record.id)
         }
 
         return changedIDs
     }
 
-    private static func effectiveFrame(_ r: WindowRecord) -> CGRect {
+    fileprivate static func effectiveFrame(_ r: WindowRecord) -> CGRect {
         let screen = r.screenFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
         let clampedX = max(screen.minX, min(screen.maxX - min(r.globalFrame.width, screen.width), r.globalFrame.origin.x))
         let clampedY = max(screen.minY, min(screen.maxY - min(r.globalFrame.height, screen.height), r.globalFrame.origin.y))
@@ -341,12 +358,22 @@ struct AutoLayoutCaptureAppIcon: Identifiable {
         return movedApps(current: current, older: older, matches: matches, tolerance: tolerance)
     }
 
+    private struct MovedAppDelta {
+        let bundleID: String
+        let appName: String?
+        var maxDelta: CGFloat
+        var sumDelta: CGFloat
+        var hasFullScreenChange: Bool
+    }
+
     fileprivate static func movedApps(current: [WindowRecord],
                                       older: [WindowRecord],
                                       matches: AutoLayoutRecordMatches,
                                       tolerance: CGFloat = 4,
                                       previousCaptureBeforeOlder: [WindowRecord]? = nil) -> [AutoLayoutCaptureAppIcon] {
-        var changedApps: [(bundleID: String, appName: String?)] = []
+        var appDeltas: [String: MovedAppDelta] = [:]
+        var appOrder: [String] = []
+
         for (currentIndex, olderIndex) in matches.olderIndexByCurrentIndex.sorted(by: { $0.key < $1.key }) {
             let record = current[currentIndex]
             guard AutoLayoutCaptureIndicator.hasGeometryOrFullScreenChange(
@@ -367,12 +394,80 @@ struct AutoLayoutCaptureAppIcon: Identifiable {
                     continue
                 }
             }
+
+            let curFrame = AutoLayoutCaptureIndicator.effectiveFrame(record)
+            let oldFrame = AutoLayoutCaptureIndicator.effectiveFrame(older[olderIndex])
+            let posDelta = abs(curFrame.origin.x - oldFrame.origin.x) + abs(curFrame.origin.y - oldFrame.origin.y)
+            let dimDelta = abs(curFrame.width - oldFrame.width) + abs(curFrame.height - oldFrame.height)
+            let totalDelta = posDelta + dimDelta
+
             let bundleID = record.windowID.appBundleID
-            if !changedApps.contains(where: { $0.bundleID == bundleID }) {
-                changedApps.append((bundleID, record.windowID.appName))
+            if var existing = appDeltas[bundleID] {
+                existing.maxDelta = max(existing.maxDelta, totalDelta)
+                existing.sumDelta += totalDelta
+                if fullScreenChanged { existing.hasFullScreenChange = true }
+                appDeltas[bundleID] = existing
+            } else {
+                appOrder.append(bundleID)
+                appDeltas[bundleID] = MovedAppDelta(
+                    bundleID: bundleID,
+                    appName: record.windowID.appName,
+                    maxDelta: totalDelta,
+                    sumDelta: totalDelta,
+                    hasFullScreenChange: fullScreenChanged
+                )
             }
         }
-        return resolve(changedApps)
+
+        guard !appDeltas.isEmpty else { return [] }
+
+        // If 3 or fewer apps changed, preserve standard capture order
+        if appDeltas.count <= 3 {
+            let changedApps = appOrder.compactMap { bundleID -> (bundleID: String, appName: String?)? in
+                guard let delta = appDeltas[bundleID] else { return nil }
+                return (delta.bundleID, delta.appName)
+            }
+            return resolve(changedApps)
+        }
+
+        // When more than 3 apps are detected, check real movement / dimension changes against cache.
+        // The target is finding the real 1 app for the blue symbol row, but the absolute maximum is 3.
+        let realMovementThreshold: CGFloat = 15.0
+        let frontmostID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+
+        let candidates = Array(appDeltas.values)
+        let sorted = candidates.sorted { lhs, rhs in
+            if lhs.hasFullScreenChange != rhs.hasFullScreenChange {
+                return lhs.hasFullScreenChange
+            }
+            let lhsIsFront = (lhs.bundleID == frontmostID && lhs.maxDelta >= realMovementThreshold)
+            let rhsIsFront = (rhs.bundleID == frontmostID && rhs.maxDelta >= realMovementThreshold)
+            if lhsIsFront != rhsIsFront {
+                return lhsIsFront
+            }
+            return lhs.maxDelta > rhs.maxDelta
+        }
+
+        let realMoved = sorted.filter { $0.hasFullScreenChange || $0.maxDelta >= realMovementThreshold }
+        let selected: [MovedAppDelta]
+        if realMoved.count == 1 {
+            selected = [realMoved[0]]
+        } else if realMoved.count >= 2 {
+            // If top app dominates (e.g. >= 40pt and >= 2.5x the second app), isolate to the real 1 app
+            if let first = realMoved.first,
+               first.maxDelta >= 40,
+               first.maxDelta >= realMoved[1].maxDelta * 2.5,
+               first.bundleID == frontmostID || !realMoved[1].hasFullScreenChange {
+                selected = [first]
+            } else {
+                selected = Array(realMoved.prefix(3))
+            }
+        } else {
+            // If none reached 15pt, pick the single app with highest delta as the real 1 app
+            selected = [sorted[0]]
+        }
+
+        return resolve(selected.map { ($0.bundleID, $0.appName) })
     }
 
     fileprivate static func apps(in records: [WindowRecord], at indices: [Int]) -> [AutoLayoutCaptureAppIcon] {
@@ -415,7 +510,8 @@ struct AutoLayoutCapturePresentation: Identifiable {
     static func make(
         from entries: [AutoSaveEntry],
         displayScreenKey: String,
-        currentScreenKey: String
+        currentScreenKey: String,
+        latestEntryID: UUID? = nil
     ) -> [AutoLayoutCapturePresentation] {
         let displayEntries = entries.filter { $0.screenKey == displayScreenKey }
         // Capture the startup baseline once on the main thread and thread it
@@ -461,7 +557,7 @@ struct AutoLayoutCapturePresentation: Identifiable {
 
             return AutoLayoutCapturePresentation(
                 entry: entry,
-                isLatest: index == 0,
+                isLatest: latestEntryID.map { entry.id == $0 } ?? (index == 0),
                 matchesCurrentScreens: entry.screenKey == currentScreenKey,
                 changeIndicator: indicator,
                 activityApps: activityApps,
@@ -579,15 +675,17 @@ struct AutoLayoutHeroCard: View {
     var captures: [AutoLayoutCapturePresentation] = []
     var onRestoreCapture: (UUID) -> Void = { _ in }
     var selectedCaptureID: UUID? = nil
+    var isViewingNonLiveLayout: Bool = false
     var onSelectCapture: ((UUID) -> Void)? = nil
     var isExpanded: Binding<Bool>? = nil
     @State private var internalExpanded: Bool = true
     @State private var isHeaderHovered: Bool = false
-    /// Briefly true after a new capture arrives (not when viewing an earlier one).
+    /// Briefly true after a new capture arrives (not while a non-live layout is selected).
     @State private var justUpdated: Bool = false
     @State private var updateFlashTask: Task<Void, Never>? = nil
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.liquidGlassEnabled) private var liquidGlassEnabled
 
     private var expandedBinding: Binding<Bool> {
         isExpanded ?? $internalExpanded
@@ -671,8 +769,8 @@ struct AutoLayoutHeroCard: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .onChange(of: capturedAt) { _, newDate in
             // Only flash when the user is looking at the live/latest state,
-            // not when they are browsing an earlier capture.
-            guard newDate != nil, !isViewingEarlierCapture else { return }
+            // not while they are browsing a non-live layout.
+            guard newDate != nil, !shouldShowRestoreAction else { return }
             updateFlashTask?.cancel()
             withAnimation(.easeInOut(duration: 0.25)) { justUpdated = true }
             updateFlashTask = Task {
@@ -683,28 +781,36 @@ struct AutoLayoutHeroCard: View {
         }
     }
 
-    /// Whether the selected row is older than the newest capture for this display.
-    private var isViewingEarlierCapture: Bool {
+    /// A restore action appears whenever the focused layout is not the live one.
+    private var shouldShowRestoreAction: Bool {
         guard let selectedCaptureID else { return false }
-        return selectedCaptureID != captures.first(where: \.isLatest)?.id
+        return isViewingNonLiveLayout || selectedCaptureID != captures.first(where: \.isLatest)?.id
     }
 
     @ViewBuilder
     private var restoreButton: some View {
         // Label varies by state:
         //   • No capture at all        → disabled, "No Capture Yet"
-        //   • Latest capture, no focus → passive,  "Layout Saved" (clock)
-        //   • Earlier capture focused  → active,   "Restore" (back-arrow)
+        //   • Live layout, no history focus → passive, "Layout Saved" (clock)
+        //   • Any non-live layout focused  → "Restore" (back-arrow), disabled when displays differ
         //
         // The card heading (AUTO LAYOUT TIMELINE) already distinguishes this
         // button from the toolbar's Restore. Accessibility labels spell it out
         // explicitly so VoiceOver users hear the difference.
-        if #available(macOS 26.0, *) {
+        if #available(macOS 26.0, *), liquidGlassEnabled {
             restoreButtonContent
                 .glassEffect(
                     .regular.tint(tint.opacity(isStale ? 0.26 : 0.42)).interactive(),
                     in: .rect(cornerRadius: 18)
                 )
+                .overlay {
+                    LiquidGlassSpecularRim(
+                        cornerRadius: 18,
+                        isSelected: !isStale,
+                        isNested: true,
+                        tint: tint
+                    )
+                }
         } else {
             restoreButtonContent
                 .background(
@@ -720,15 +826,15 @@ struct AutoLayoutHeroCard: View {
 
     /// The inner content of the restore button, split by interaction mode.
     ///
-    /// - **Active** (`isViewingEarlierCapture`): a real tappable `Button` that
-    ///   restores the focused earlier capture. Label: "Restore".
-    /// - **Passive** (latest / no focus): a non-interactive label that flashes
+    /// - **Non-live selection**: a real button labeled "Restore", disabled when
+    ///   the selected capture belongs to another display setup.
+    /// - **Live selection**: a non-interactive label that flashes
     ///   "Layout updated ✓" for 2.5 s after every new capture, then rests as
     ///   "Layout Saved". Nothing happens on tap — the layout is already current.
     @ViewBuilder
     private var restoreButtonContent: some View {
-        if isViewingEarlierCapture {
-            // Active: tappable restore for the earlier capture in focus.
+        if shouldShowRestoreAction {
+            // Restore the selected capture when its display setup is applicable.
             Button(action: onRestore) {
                 HStack(spacing: 7) {
                     Image(systemName: "arrow.uturn.backward")
@@ -789,12 +895,18 @@ struct AutoLayoutHeroCard: View {
         .padding(.vertical, 9)
 
         return Group {
-            if #available(macOS 26.0, *) {
+            if #available(macOS 26.0, *), liquidGlassEnabled {
                 content
                     .glassEffect(
                         .regular.tint(Color.secondary.opacity(0.12)).interactive(),
                         in: .rect(cornerRadius: 18)
                     )
+                    .overlay {
+                        LiquidGlassSpecularRim(
+                            cornerRadius: 18,
+                            isNested: true
+                        )
+                    }
             } else {
                 content
                     .background(
@@ -825,12 +937,7 @@ struct AutoLayoutHeroCard: View {
                     Text("Recent Auto Captures".localized(language))
                         .font(.system(size: 12, weight: .semibold))
 
-                    Text("\(captures.count)")
-                        .font(.system(size: 10, weight: .semibold, design: .rounded))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.08), in: Capsule())
+                    captureCountBadge
 
                     Spacer(minLength: 8)
 
@@ -849,9 +956,10 @@ struct AutoLayoutHeroCard: View {
             .onHover { hovering in
                 isHeaderHovered = hovering
             }
-            .background(
-                RoundedRectangle(cornerRadius: expandedBinding.wrappedValue ? 10 : 12, style: .continuous)
-                    .fill(isHeaderHovered ? Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.04) : Color.clear)
+            .liquidGlass(
+                cornerRadius: expandedBinding.wrappedValue ? 10 : 12,
+                tint: tint,
+                isHovered: isHeaderHovered
             )
 
             if expandedBinding.wrappedValue {
@@ -860,6 +968,7 @@ struct AutoLayoutHeroCard: View {
                         CaptureRow(
                             capture: capture,
                             isSelected: selectedCaptureID == capture.id,
+                            isViewingNonLiveLayout: isViewingNonLiveLayout,
                             title: capture.title(at: now, language: language),
                             now: now,
                             tint: tint,
@@ -879,28 +988,33 @@ struct AutoLayoutHeroCard: View {
                 .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
-        .background {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(.ultraThinMaterial)
-        }
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(Color.primary.opacity(colorScheme == .dark ? 0.18 : 0.10), lineWidth: 1)
-        }
-        .shadow(
-            color: Color.black.opacity(colorScheme == .dark ? 0.25 : 0.06),
-            radius: 4,
-            x: 0,
-            y: 2
-        )
+        .liquidGlass(cornerRadius: 14, style: .nestedCard)
         .animation(.spring(response: 0.35, dampingFraction: 0.82), value: expandedBinding.wrappedValue)
+    }
+
+    @ViewBuilder
+    private var captureCountBadge: some View {
+        let label = Text("\(captures.count)")
+            .font(.system(size: 10, weight: .semibold, design: .rounded))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+
+        if #available(macOS 26.0, *), liquidGlassEnabled {
+            label.glassEffect(.regular, in: Capsule())
+        } else {
+            label.background(
+                Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.08),
+                in: Capsule()
+            )
+        }
     }
 
     /// A row that displays or restores one auto capture.
     private struct CaptureRow: View {
         let capture: AutoLayoutCapturePresentation
         var isSelected: Bool = false
+        var isViewingNonLiveLayout: Bool = false
         let title: String
         let now: Date
         let tint: Color
@@ -910,6 +1024,7 @@ struct AutoLayoutHeroCard: View {
         @State private var isHovering = false
 
         private var isApplicable: Bool { capture.matchesCurrentScreens }
+        private var isDimmed: Bool { !isSelected && (isViewingNonLiveLayout || !isApplicable) }
 
         private var rowAccessibilityLabel: String {
             guard !capture.activityApps.isEmpty else { return title }
@@ -925,7 +1040,7 @@ struct AutoLayoutHeroCard: View {
 
                     Text(capture.ageTitle(at: now, language: language))
                         .font(.system(size: 12, weight: .medium, design: .rounded))
-                        .foregroundStyle(isApplicable ? AnyShapeStyle(.primary) : AnyShapeStyle(.tertiary))
+                        .foregroundStyle(isDimmed ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.primary))
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
                         .layoutPriority(0)
@@ -945,22 +1060,17 @@ struct AutoLayoutHeroCard: View {
                 .padding(.horizontal, 6)
                 .padding(.vertical, 3)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(isSelected ? tint.opacity(0.16) : (tint.opacity(isHovering && isApplicable ? 0.12 : 0)))
+                .liquidGlass(
+                    cornerRadius: 8,
+                    isSelected: isSelected,
+                    tint: tint,
+                    isHovered: isHovering && isApplicable
                 )
-                .overlay {
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .stroke(
-                            isSelected ? tint.opacity(0.30) : tint.opacity(isHovering && isApplicable ? 0.20 : 0),
-                            lineWidth: isSelected ? 1 : 0.75
-                        )
-                        .allowsHitTesting(false)
-                }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled(!isApplicable)
+            .opacity(isDimmed ? 0.48 : 1)
             .mainWindowSymbolHoverRegion()
             .onHover { isHovering = $0 }
             .accessibilityElement(children: .ignore)
@@ -988,7 +1098,6 @@ struct AutoLayoutHeroCard: View {
                 }
             }
             .fixedSize()
-            .opacity(isApplicable ? 1 : 0.45)
             .accessibilityHidden(true)
         }
 
@@ -1018,7 +1127,7 @@ struct AutoLayoutHeroCard: View {
                     }
                     .foregroundStyle(capture.changeIndicator.color)
                     .frame(minWidth: 20)
-                case .history:
+                case .history, .unchanged:
                     Image(systemName: "clock.arrow.circlepath")
                         .mainWindowSymbolAnimation(.wiggleByLayer, capturesClicks: false)
                         .font(.system(size: 11, weight: .semibold))

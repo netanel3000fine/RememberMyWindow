@@ -48,6 +48,7 @@ private enum OnboardingPhase { case setup, guide }
 
 struct OnboardingSetupView: View {
     @EnvironmentObject private var manager: WindowManager
+    @Environment(\.liquidGlassEnabled) private var liquidGlassEnabled
     @Binding var selectedLanguage: AppLanguage
     var onContinue: () -> Void
 
@@ -245,22 +246,33 @@ struct OnboardingSetupView: View {
             }
 
             Button(action: onContinue) {
-                Text("Skip for now".localized(selectedLanguage))
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 7)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .overlay {
-                        Capsule()
-                            .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
-                    }
-                    .shadow(color: .black.opacity(0.10), radius: 4, x: 0, y: 2)
+                skipButtonLabel
             }
             .buttonStyle(.plain)
         }
         .padding(.horizontal, 28)
         .animation(.spring(response: 0.34, dampingFraction: 0.86), value: manager.isWindowServerInitializing)
+    }
+
+    @ViewBuilder
+    private var skipButtonLabel: some View {
+        let label = Text("Skip for now".localized(selectedLanguage))
+            .font(.system(size: 13, weight: .medium))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 7)
+
+        if #available(macOS 26.0, *), liquidGlassEnabled {
+            label.glassEffect(.regular.interactive(), in: Capsule())
+        } else {
+            label
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay {
+                    Capsule()
+                        .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
+                }
+                .shadow(color: .black.opacity(0.10), radius: 4, x: 0, y: 2)
+        }
     }
 
     @ViewBuilder
@@ -416,6 +428,7 @@ struct WindowServerLoadingStatus: View {
 
     var language: AppLanguage
     var style: Style = .onboarding
+    @Environment(\.liquidGlassEnabled) private var liquidGlassEnabled
 
     var body: some View {
         styledStatus
@@ -427,12 +440,22 @@ struct WindowServerLoadingStatus: View {
     private var styledStatus: some View {
         switch style {
         case .onboarding:
-            statusContent
-                .padding(.horizontal, 22)
-                .frame(minWidth: 188, minHeight: 42)
-                .background(Color.primary.opacity(0.07), in: Capsule())
+            onboardingStatusPill
         case .toolbar:
             statusContent
+        }
+    }
+
+    @ViewBuilder
+    private var onboardingStatusPill: some View {
+        let content = statusContent
+            .padding(.horizontal, 22)
+            .frame(minWidth: 188, minHeight: 42)
+
+        if #available(macOS 26.0, *), liquidGlassEnabled {
+            content.glassEffect(.regular, in: Capsule())
+        } else {
+            content.background(Color.primary.opacity(0.07), in: Capsule())
         }
     }
 

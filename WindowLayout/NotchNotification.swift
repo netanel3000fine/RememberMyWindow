@@ -116,7 +116,7 @@ final class NotchNotificationWindow: NSPanel {
         self.data = NotificationData(title: title, subtitle: finalSubtitle, bundleID: bundleID, appIcon: appIcon)
         
         let notchDepth = builtInScreen().safeAreaInsets.top > 0 ? builtInScreen().safeAreaInsets.top : 24.0
-        let dynamicPillHeight = notchDepth + (isCompact ? 24.0 : 38.0)
+        let dynamicPillHeight = notchDepth + (isCompact ? 26.0 : 38.0)
         let shoulder = NotchShapeLayout.shoulder(forHeight: dynamicPillHeight)
         self.pillWidth = bodyWidth + shoulder * 2
         
@@ -155,7 +155,7 @@ final class NotchNotificationWindow: NSPanel {
         let screen = builtInScreen()
         let sf = screen.frame
         let notchDepth = screen.safeAreaInsets.top > 0 ? screen.safeAreaInsets.top : 24.0
-        let dynamicPillHeight = notchDepth + (isCompact ? 24.0 : 38.0)
+        let dynamicPillHeight = notchDepth + (isCompact ? 26.0 : 38.0)
         let windowHeight = dynamicPillHeight + 20.0
         let visibleY  = sf.maxY - windowHeight
         let originX   = sf.midX - self.pillWidth / 2

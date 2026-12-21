@@ -64,6 +64,37 @@ struct LayoutsView: View {
     }
 }
 
+/// Tracks the full card hover region and applies hover state without animation.
+private struct StableHoverRegionModifier: ViewModifier {
+    let onHoverChanged: (Bool) -> Void
+
+    private func setHovering(_ hovering: Bool) {
+        var transaction = Transaction()
+        transaction.animation = nil
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            onHoverChanged(hovering)
+        }
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .contentShape(Rectangle())
+            .onHover { hovering in
+                setHovering(hovering)
+            }
+            .onDisappear {
+                setHovering(false)
+            }
+    }
+}
+
+private extension View {
+    func stableHoverRegion(onHoverChanged: @escaping (Bool) -> Void) -> some View {
+        modifier(StableHoverRegionModifier(onHoverChanged: onHoverChanged))
+    }
+}
+
 // MARK: - Snapshot List View
 
 struct SnapshotListView: View {
@@ -118,13 +149,13 @@ struct SnapshotListView: View {
                                     isSelected: manager.selectedSnapshotKey == live.key,
                                     prominent: true,
                                     tint: themeColor.color(seed: 1),
-                                    isHovered: hoveredKey == live.key
+                                    isHovered: hoveredKey == live.key,
+                                    keepsNativeRowSurfaceMounted: true
                                 )
                                 .contentShape(Rectangle())
-                                .mainWindowSymbolHoverRegion()
-                                .onHover { isHovered in
-                                    if isHovered { hoveredKey = live.key }
-                                    else if hoveredKey == live.key { hoveredKey = nil }
+                                .mainWindowSymbolHoverRegion(isHovered: hoveredKey == live.key)
+                                .stableHoverRegion { hovering in
+                                    updateHoveredKey(live.key, isHovering: hovering)
                                 }
                                 .onTapGesture {
                                     manager.selectedSnapshotKey = live.key
@@ -173,13 +204,13 @@ struct SnapshotListView: View {
                                         isSelected: manager.selectedSnapshotKey == item.key,
                                         prominent: false,
                                         tint: themeColor.color(seed: 1),
-                                        isHovered: hoveredKey == item.key
+                                        isHovered: hoveredKey == item.key,
+                                        keepsNativeRowSurfaceMounted: true
                                     )
                                     .contentShape(Rectangle())
-                                    .mainWindowSymbolHoverRegion()
-                                    .onHover { isHovered in
-                                        if isHovered { hoveredKey = item.key }
-                                        else if hoveredKey == item.key { hoveredKey = nil }
+                                    .mainWindowSymbolHoverRegion(isHovered: hoveredKey == item.key)
+                                    .stableHoverRegion { hovering in
+                                        updateHoveredKey(item.key, isHovering: hovering)
                                     }
                                     .onTapGesture {
                                         manager.selectedSnapshotKey = item.key
@@ -198,12 +229,12 @@ struct SnapshotListView: View {
                             }
                         }
                     }
-                    .padding(8)
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .stroke(Color.primary.opacity(colorScheme == .dark ? 0.18 : 0.10), lineWidth: 1)
-                    }
+                    .modifier(
+                        SidebarGlassListSectionSurface(
+                            cornerRadius: 16,
+                            fallbackStroke: Color.primary.opacity(colorScheme == .dark ? 0.18 : 0.10)
+                        )
+                    )
                 }
                 .padding(12)
             }
@@ -297,6 +328,16 @@ struct SnapshotListView: View {
                 isHighlighted: isApplicable,
                 badgeStatus: isApplicable ? .live : nil
             )
+        }
+    }
+
+    private func updateHoveredKey(_ key: String, isHovering: Bool) {
+        if isHovering {
+            if hoveredKey != key {
+                hoveredKey = key
+            }
+        } else if hoveredKey == key {
+            hoveredKey = nil
         }
     }
 }
@@ -595,6 +636,7 @@ struct WindowRowContainer: View {
     let appLanguage: AppLanguage
     let themeColor: ThemeColor
     @EnvironmentObject var manager: WindowManager
+    @Environment(\.liquidGlassEnabled) private var liquidGlassEnabled
     @State private var isRowHovered = false
     
     var body: some View {
@@ -716,8 +758,10 @@ struct WindowRowContainer: View {
         .padding(.vertical, 12)
         .liquidGlass(isSelected: isCurrentApp || isForeground, prominent: false, tint: themeColor.color(seed: 6), isHovered: isRowHovered)
         .overlay {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(isRowHovered ? themeColor.color(seed: 6).opacity(0.35) : Color.clear, lineWidth: 1.5)
+            if !liquidGlassEnabled {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(isRowHovered ? themeColor.color(seed: 6).opacity(0.35) : Color.clear, lineWidth: 1.5)
+            }
         }
         .mainWindowSymbolHoverRegion()
         .onHover { hovering in
@@ -747,10 +791,34 @@ struct WindowGridCard: View {
     let appLanguage: AppLanguage
     let themeColor: ThemeColor
     @EnvironmentObject var manager: WindowManager
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.liquidGlassEnabled) private var liquidGlassEnabled
     @State private var isCardHovered = false
     private var appID: String { record.windowID.appBundleID }
     private var isCommandTriggerActive: Bool { snapshot.commandExcludedBundleIDs.contains(appID) }
     private var showsHoverActions: Bool { !snapshot.isAutoSave && isCardHovered }
+
+    @ViewBuilder
+    private func actionStripSurface<Content: View>(for content: Content) -> some View {
+        if #available(macOS 26.0, *), liquidGlassEnabled {
+            content
+                .glassEffect(
+                    .regular.tint(colorScheme == .dark ? Color.black.opacity(0.45) : Color.white.opacity(0.58)).interactive(),
+                    in: Capsule()
+                )
+                .overlay {
+                    LiquidGlassSpecularRim(isCapsule: true, isSelected: true)
+                }
+                .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.34 : 0.14), radius: 6, x: 0, y: 2)
+        } else {
+            content
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay {
+                    Capsule()
+                        .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5)
+                }
+        }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -789,6 +857,30 @@ struct WindowGridCard: View {
                     .transition(.opacity)
                 }
             }
+            .overlay(alignment: .top) {
+                if (isFull || isCurrentApp) && !showsHoverActions {
+                    Text((isFull ? "Full Screen" : "Active").localized(appLanguage))
+                        .font(.system(size: 7.5, weight: .bold))
+                        .lineLimit(1)
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background {
+                            Capsule()
+                                .fill(.ultraThinMaterial)
+                                .overlay {
+                                    Capsule()
+                                        .fill(Color.green.opacity(0.24))
+                                }
+                        }
+                        .overlay {
+                            Capsule()
+                                .strokeBorder(Color.green.opacity(0.45), lineWidth: 0.5)
+                        }
+                        .offset(y: -6)
+                        .transition(.opacity)
+                }
+            }
             .overlay(alignment: .topTrailing) {
                 if isForeground && !showsHoverActions {
                     Image(systemName: "square.3.layers.3d.top.filled")
@@ -823,25 +915,26 @@ struct WindowGridCard: View {
             }
             .overlay(alignment: .bottom) {
                 if showsHoverActions {
-                    HStack(spacing: 2) {
-                        ExcludeCommandButton(appLanguage: appLanguage, isIncluded: isCommandTriggerActive) {
-                            manager.toggleCommandExclusion(key: key, bundleID: appID)
-                        }
+                    actionStripSurface(
+                        for: HStack(spacing: 2) {
+                            ExcludeCommandButton(appLanguage: appLanguage, isIncluded: isCommandTriggerActive) {
+                                manager.toggleCommandExclusion(key: key, bundleID: appID)
+                            }
 
-                        BringToFrontButton(appLanguage: appLanguage, isActive: isForeground) {
-                            manager.setForegroundApp(key: key, bundleID: appID)
-                            manager.bringAppToFront(bundleID: appID)
-                        }
+                            BringToFrontButton(appLanguage: appLanguage, isActive: isForeground) {
+                                manager.setForegroundApp(key: key, bundleID: appID)
+                                manager.bringAppToFront(bundleID: appID)
+                            }
 
-                        DeleteSessionAppButton(appLanguage: appLanguage) {
-                            manager.removeAppFromSnapshot(key: key, windowID: record.windowID)
+                            DeleteSessionAppButton(appLanguage: appLanguage) {
+                                manager.removeAppFromSnapshot(key: key, windowID: record.windowID)
+                            }
                         }
-                    }
-                    .padding(.horizontal, 4)
-                    .padding(.vertical, 2)
-                    .background(.ultraThinMaterial, in: Capsule())
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 2)
+                    )
                     .shadow(color: .black.opacity(0.18), radius: 3, x: 0, y: 1)
-                    .scaleEffect(0.8, anchor: .bottom)
+                    .scaleEffect(0.92, anchor: .bottom)
                     .offset(y: 6)
                     .transition(.opacity.combined(with: .scale(scale: 0.9, anchor: .bottom)))
                 }
@@ -849,41 +942,31 @@ struct WindowGridCard: View {
             .padding(.top, 10)
             .padding(.horizontal, 10)
 
-            // ── App name + status ──────────────────────────────────────
-            VStack(spacing: 2) {
-                Text(record.windowID.appName ?? record.windowID.appBundleID)
-                    .font(.system(.caption, design: .rounded).weight(.semibold))
-                    .lineLimit(2)
-                    .multilineTextAlignment(.center)
-                    .minimumScaleFactor(0.8)
-
-                if isFull {
-                    Text("Full Screen".localized(appLanguage))
-                        .font(.system(size: 8, weight: .bold))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 2)
-                        .background(Color.green.opacity(0.18))
-                        .foregroundStyle(.primary)
-                        .clipShape(Capsule())
-                } else if isCurrentApp {
-                    Text("Active".localized(appLanguage))
-                        .font(.system(size: 8, weight: .bold))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 2)
-                        .background(Color.green.opacity(0.18))
-                        .foregroundStyle(.primary)
-                        .clipShape(Capsule())
-                }
-            }
-            .padding(.top, 4)
-            .padding(.bottom, 8)
-            .padding(.horizontal, 8)
+            // ── App name ──────────────────────────────────────────────
+            Text(record.windowID.appName ?? record.windowID.appBundleID)
+                .font(.system(.caption, design: .rounded).weight(.semibold))
+                .lineLimit(2)
+                .multilineTextAlignment(.center)
+                .minimumScaleFactor(0.8)
+                .padding(.top, 4)
+                .padding(.bottom, 8)
+                .padding(.horizontal, 8)
         }
-        .frame(maxWidth: .infinity)
-        .liquidGlass(isSelected: isCurrentApp || isForeground, prominent: false, tint: themeColor.color(seed: 6), isHovered: isCardHovered)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .liquidGlass(
+            cornerRadius: 14,
+            isSelected: isCurrentApp || isForeground,
+            prominent: false,
+            tint: themeColor.color(seed: 6),
+            isHovered: isCardHovered,
+            isInteractive: true,
+            style: .clearCard
+        )
         .overlay {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(isCardHovered ? rowTint.opacity(0.4) : Color.clear, lineWidth: 1.5)
+            if !liquidGlassEnabled {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(isCardHovered ? rowTint.opacity(0.4) : Color.clear, lineWidth: 1.5)
+            }
         }
         .mainWindowSymbolHoverRegion()
         .onHover { hovering in
@@ -1021,15 +1104,7 @@ struct LocationBlock: View {
         }
         .padding(10)
         .fixedSize(horizontal: true, vertical: true)
-        .background {
-            VisualEffectView(material: .selection, blendingMode: .withinWindow)
-                .opacity(0.4)
-                .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-        }
-        .overlay {
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .stroke(Color.white.opacity(0.05), lineWidth: 0.5)
-        }
+        .modifier(AdaptiveLocationGlassSurface())
         .animation(.spring(response: 0.35, dampingFraction: 0.85), value: layout)
     }
 }
@@ -1046,7 +1121,7 @@ struct DeleteSessionAppButton: View {
                 .frame(width: 26, height: 26)
             Image(systemName: "trash")
                 .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(isHovered ? Color.red : Color.red.opacity(0.7))
+                .foregroundStyle(isHovered ? Color.red : Color.red.opacity(0.88))
         }
         .frame(width: 26, height: 26)
         .contentShape(Circle())
@@ -1070,8 +1145,8 @@ struct ExcludeCommandButton: View {
             // Background capsule
             Capsule()
                 .fill(isIncluded
-                      ? Color.green.opacity(0.1)
-                      : (isHovered ? Color.primary.opacity(0.08) : Color.primary.opacity(0.02)))
+                      ? Color.green.opacity(0.18)
+                      : (isHovered ? Color.primary.opacity(0.14) : Color.primary.opacity(0.08)))
                 .frame(width: 56, height: 26)
             
             // Command badge — use a ZStack.topTrailing for the inclusion checkmark badge
@@ -1080,7 +1155,7 @@ struct ExcludeCommandButton: View {
                     .font(.system(size: 11, weight: .bold, design: .rounded))
                     .foregroundStyle(isIncluded 
                                      ? Color.primary
-                                     : (isHovered ? Color.primary.opacity(0.65) : Color.secondary.opacity(0.35)))
+                                     : (isHovered ? Color.primary : Color.primary.opacity(0.78)))
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
                 
@@ -1134,7 +1209,7 @@ struct BringToFrontButton: View {
             Image(systemName: "square.3.layers.3d.top.filled")
                 .mainWindowSymbolAnimation(.wiggleByLayer, capturesClicks: false)
                 .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(isActive ? activeAccentText : (isHovered ? Color.primary : Color.secondary))
+                .foregroundStyle(isActive ? activeAccentText : (isHovered ? Color.primary : Color.primary.opacity(0.80)))
         }
         .frame(width: 26, height: 26)
         .contentShape(Circle())
@@ -1154,9 +1229,10 @@ struct BringToFrontButton: View {
 struct AutoLayoutCenterView: View {
     @EnvironmentObject var manager: WindowManager
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.liquidGlassEnabled) private var liquidGlassEnabled
+    @Environment(\.minimalVisualAnimationsEnabled) private var minimalVisualAnimations
     @AppStorage("themeColor") private var themeColor: ThemeColor = .default
     @AppStorage("appLanguage") private var appLanguage: AppLanguage = .auto
-    @AppStorage("minimalVisualAnimations") private var minimalVisualAnimations: Bool = true
     @State private var isEarlierExpanded: Bool = true
     @State private var timelineSelectionTask: Task<Void, Never>? = nil
     @State private var pendingTimelineCaptureID: UUID? = nil
@@ -1267,13 +1343,14 @@ struct AutoLayoutCenterView: View {
 
     var body: some View {
         GeometryReader { outerGeo in
-            let isViewingEarlier = (manager.selectedAutoSaveEntryID != nil) &&
-                                   (manager.selectedAutoSaveEntryID != manager.autoSaveStore?.entry(forScreenKey: activeScreenKey)?.id)
+            let liveEntryID = currentEntry?.id
+            let isViewingNonLiveLayout = manager.selectedAutoSaveEntryID != nil &&
+                                         activeEntry?.id != liveEntryID
 
             VStack(alignment: .leading, spacing: 16) {
-                // Return to latest banner if an earlier capture is selected
-                if isViewingEarlier, let entry = activeEntry {
-                    earlierCaptureBanner(entry: entry, activeScreenKey: activeScreenKey)
+                // Keep a direct route to the live display layout for every historical selection.
+                if isViewingNonLiveLayout, let entry = activeEntry {
+                    earlierCaptureBanner(entry: entry, latestEntryID: liveEntryID)
                         .transition(.opacity.combined(with: .move(edge: .top)))
                         .clipped()
                         .fullVisualAnimations()
@@ -1301,6 +1378,7 @@ struct AutoLayoutCenterView: View {
                         captures: activeCaptures,
                         onRestoreCapture: { manager.restoreAutoLayout(entryID: $0) },
                         selectedCaptureID: manager.selectedAutoSaveEntryID,
+                        isViewingNonLiveLayout: isViewingNonLiveLayout,
                         onSelectCapture: { tappedID in
                             forceFullWindowsAnimated = false
                             selectCapture(tappedID, timelineID: tappedID)
@@ -1308,11 +1386,12 @@ struct AutoLayoutCenterView: View {
                         isExpanded: $isEarlierExpanded,
                         now: context.date
                     )
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .stroke(Color.primary.opacity(colorScheme == .dark ? 0.18 : 0.10), lineWidth: 1)
-                    }
+                    .modifier(
+                        AdaptiveGlassCardSurface(
+                            cornerRadius: 16,
+                            fallbackStroke: Color.primary.opacity(colorScheme == .dark ? 0.18 : 0.10)
+                        )
+                    )
                 }
                 .fixedSize(horizontal: false, vertical: true)
 
@@ -1344,7 +1423,7 @@ struct AutoLayoutCenterView: View {
                             snapshot: snap,
                             selectedRecordID: manager.selectedRecordID,
                             tint: themeColor.color(seed: 0),
-                            enable3DHover: !isViewingEarlier,
+                            enable3DHover: !isViewingNonLiveLayout,
                             animateWindowReveal: true,
                             isMainWindow: true,
                             isWindowArrangementPreview: true,
@@ -1370,7 +1449,7 @@ struct AutoLayoutCenterView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .animation(.spring(response: 0.5, dampingFraction: 0.85), value: isViewingEarlier)
+            .animation(.spring(response: 0.5, dampingFraction: 0.85), value: isViewingNonLiveLayout)
             .fullVisualAnimations()
             .frame(width: outerGeo.size.width, height: outerGeo.size.height, alignment: .topLeading)
         }
@@ -1401,7 +1480,7 @@ struct AutoLayoutCenterView: View {
         }
     }
 
-    private func earlierCaptureBanner(entry: AutoSaveEntry, activeScreenKey: String) -> some View {
+    private func earlierCaptureBanner(entry: AutoSaveEntry, latestEntryID: UUID?) -> some View {
         HStack(spacing: 10) {
             HStack(spacing: 10) {
                 Image(systemName: "clock.arrow.circlepath")
@@ -1423,59 +1502,49 @@ struct AutoLayoutCenterView: View {
 
             Spacer(minLength: 10)
 
-            Button {
+            AutoLayoutReturnToLatestButton(
+                tint: themeColor.color(seed: 0),
+                appLanguage: appLanguage
+            ) {
                 var t = Transaction(animation: .spring(response: 0.5, dampingFraction: 0.85))
                 t.disablesAnimations = false
                 withTransaction(t) {
                     forceFullWindowsAnimated = true
                     returnToLatestTrigger = UUID()
-                    let latestID = displayEntries.first?.id
-                    if activeScreenKey == manager.currentFingerprint.key {
-                        selectCapture(nil, timelineID: latestID)
-                    } else {
-                        selectCapture(latestID, timelineID: latestID)
-                    }
+                    selectCapture(nil, timelineID: latestEntryID)
                     isEarlierExpanded = false
                 }
-            } label: {
-                Label {
-                    Text("Return to Latest".localized(appLanguage))
-                } icon: {
-                    Image(systemName: "arrow.uturn.backward")
-                        .mainWindowSymbolAnimation(.flip, capturesClicks: false)
-                }
-                    .font(.system(size: 12, weight: .semibold))
             }
-            .buttonStyle(.borderedProminent)
-            .mainWindowSymbolHoverRegion()
-            .controlSize(.small)
-            .tint(themeColor.color(seed: 0))
-            .coloredActionButtonEffect(
-                tint: themeColor.color(seed: 0),
-                shape: AnyShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            )
             .keyboardShortcut(.escape, modifiers: [])
-            .accessibilityHint(Text("Show the newest automatic capture".localized(appLanguage)))
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 3)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(themeColor.color(seed: 0).opacity(colorScheme == .dark ? 0.13 : 0.08), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .stroke(themeColor.color(seed: 0).opacity(colorScheme == .dark ? 0.28 : 0.18), lineWidth: 1)
-        }
+        .modifier(
+            EarlierCaptureBannerSurface(
+                tint: themeColor.color(seed: 0),
+                colorScheme: colorScheme,
+                liquidGlassEnabled: liquidGlassEnabled
+            )
+        )
     }
+}
+
+private struct ThumbnailBringToFrontHoverTarget: Equatable {
+    let screenKey: String
+    let bundleID: String
 }
 
 struct AutoLayoutSidebarWindowListView: View {
     @EnvironmentObject var manager: WindowManager
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.liquidGlassEnabled) private var liquidGlassEnabled
     @AppStorage("themeColor") private var themeColor: ThemeColor = .default
     @AppStorage("appLanguage") private var appLanguage: AppLanguage = .auto
     @State private var isOtherDisplaysExpanded: Bool = true
     @State private var symphonyHighlightRecordID: UUID? = nil
     @State private var isListHovered: Bool = false
+    @State private var hoveredBringToFrontTarget: ThumbnailBringToFrontHoverTarget? = nil
 
     private var activeScreenKey: String {
         activeEntry?.screenKey ?? manager.currentFingerprint.key
@@ -1529,13 +1598,31 @@ struct AutoLayoutSidebarWindowListView: View {
            let found = (manager.autoSaveStore?.visibleEntries ?? (rememberedEntries + entries)).first(where: { $0.id == id }) {
             return found
         }
-        return manager.autoSaveStore?.entry(forScreenKey: manager.currentFingerprint.key)
-            ?? rememberedEntries.first
-            ?? entries.first
+        return currentEntry
+    }
+
+    private var isViewingNonLiveLayout: Bool {
+        guard manager.selectedAutoSaveEntryID != nil else { return false }
+        return activeEntry?.id != currentEntry?.id
     }
 
     private var records: [WindowRecord] {
         activeEntry?.previewRecords.filter { !$0.windowID.appBundleID.isEmpty } ?? []
+    }
+
+    @ViewBuilder
+    private func countBadge(_ count: Int) -> some View {
+        let label = Text("\(count)")
+            .font(.system(size: 11, weight: .bold))
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+
+        if #available(macOS 26.0, *), liquidGlassEnabled {
+            label.glassEffect(.regular, in: Capsule())
+        } else {
+            label.background(themeColor.color(seed: 0).opacity(0.15), in: Capsule())
+        }
     }
 
     var body: some View {
@@ -1558,15 +1645,11 @@ struct AutoLayoutSidebarWindowListView: View {
                                     .font(.system(size: 13, weight: .semibold))
                                     .foregroundStyle(.secondary)
 
-                                if !otherDisplays.isEmpty {
-                                    Text("\(otherDisplays.count)")
-                                        .font(.system(size: 11, weight: .bold))
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(themeColor.color(seed: 0).opacity(0.15))
-                                        .foregroundStyle(.primary)
-                                        .clipShape(Capsule())
+                                if !rememberedDisplays.isEmpty {
+                                    countBadge(rememberedDisplays.count)
+                                }
 
+                                if !otherDisplays.isEmpty {
                                     Spacer()
 
                                     Image(systemName: "chevron.right")
@@ -1591,6 +1674,7 @@ struct AutoLayoutSidebarWindowListView: View {
                             entry: currentDisplay,
                             isSelected: isSelected,
                             isLive: true,
+                            isViewingNonLiveLayout: isViewingNonLiveLayout,
                             themeColor: themeColor
                         )
                         .onTapGesture {
@@ -1617,6 +1701,7 @@ struct AutoLayoutSidebarWindowListView: View {
                                     entry: displayEntry,
                                     isSelected: isSelected,
                                     isLive: false,
+                                    isViewingNonLiveLayout: isViewingNonLiveLayout,
                                     themeColor: themeColor
                                 )
                                 .onTapGesture {
@@ -1632,12 +1717,12 @@ struct AutoLayoutSidebarWindowListView: View {
                         .transition(.opacity.combined(with: .move(edge: .top)))
                     }
                 }
-                .padding(8)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .stroke(Color.primary.opacity(colorScheme == .dark ? 0.18 : 0.10), lineWidth: 1)
-                }
+                .modifier(
+                    SidebarGlassListSectionSurface(
+                        cornerRadius: 16,
+                        fallbackStroke: Color.primary.opacity(colorScheme == .dark ? 0.18 : 0.10)
+                    )
+                )
 
                 // 2. LATEST CAPTURED WINDOWS Section (Below Displays List)
                 VStack(alignment: .leading, spacing: 6) {
@@ -1648,13 +1733,7 @@ struct AutoLayoutSidebarWindowListView: View {
                                 .foregroundStyle(.secondary)
                             Spacer()
                             if !records.isEmpty {
-                                Text("\(records.count)")
-                                    .font(.system(size: 11, weight: .bold))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(themeColor.color(seed: 0).opacity(0.15))
-                                    .foregroundStyle(.primary)
-                                    .clipShape(Capsule())
+                                countBadge(records.count)
                             }
                         }
                         .contentShape(Rectangle())
@@ -1673,6 +1752,7 @@ struct AutoLayoutSidebarWindowListView: View {
                         }
                     }
                     .padding(.horizontal, 8)
+
 
                     if records.isEmpty {
                         VStack(spacing: 8) {
@@ -1695,10 +1775,27 @@ struct AutoLayoutSidebarWindowListView: View {
                     } else {
                         LazyVStack(spacing: 6) {
                             ForEach(records) { record in
+                                let appID = record.windowID.appBundleID
+                                let screenKey = record.screenKey
+                                let foregroundBundleID = manager.autoSaveStore?.foregroundApp(forScreenKey: screenKey)
+                                let isPreviewingForegroundReplacement = foregroundBundleID == appID
+                                    && hoveredBringToFrontTarget?.screenKey == screenKey
+                                    && hoveredBringToFrontTarget?.bundleID != appID
+
                                 AutoLayoutSidebarWindowRow(
                                     record: record,
                                     isSelected: manager.selectedRecordID == record.id,
+                                    isDimmed: false,
                                     isSymphonyActive: symphonyHighlightRecordID == record.id,
+                                    isPreviewingForegroundReplacement: isPreviewingForegroundReplacement,
+                                    onBringToFrontButtonHoverChanged: { hovering in
+                                        let target = ThumbnailBringToFrontHoverTarget(screenKey: screenKey, bundleID: appID)
+                                        if hovering {
+                                            hoveredBringToFrontTarget = target
+                                        } else if hoveredBringToFrontTarget == target {
+                                            hoveredBringToFrontTarget = nil
+                                        }
+                                    },
                                     themeColor: themeColor,
                                     appLanguage: appLanguage
                                 )
@@ -1728,6 +1825,7 @@ struct AutoLayoutSidebarWindowListView: View {
         }
         .scrollContentBackground(.hidden)
         .navigationTitle("Remember")
+        .animation(.spring(response: 0.4, dampingFraction: 0.85), value: isViewingNonLiveLayout)
         .fullVisualAnimations()
         .task(id: "\(activeScreenKey)|\(manager.autoSaveStore?.foregroundApp(forScreenKey: activeScreenKey) ?? "")|\(records.count)") {
             withAnimation(.easeOut(duration: 0.08)) {
@@ -1810,6 +1908,140 @@ struct AutoLayoutSidebarWindowListView: View {
                 try? await Task.sleep(nanoseconds: 2_500_000_000)
             }
         }
+        .onChange(of: activeEntry?.id) { _, _ in
+            hoveredBringToFrontTarget = nil
+        }
+        .onChange(of: activeScreenKey) { _, _ in
+            hoveredBringToFrontTarget = nil
+        }
+        .onDisappear {
+            hoveredBringToFrontTarget = nil
+        }
+    }
+}
+
+private struct AdaptiveGlassCardSurface: ViewModifier {
+    var cornerRadius: CGFloat
+    var fallbackStroke: Color
+    @Environment(\.liquidGlassEnabled) private var liquidGlassEnabled
+
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *), liquidGlassEnabled {
+            content.liquidGlass(cornerRadius: cornerRadius, style: .card)
+        } else {
+            content
+                .background(
+                    .regularMaterial,
+                    in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                )
+                .overlay {
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .stroke(fallbackStroke, lineWidth: 1)
+                }
+        }
+    }
+}
+
+private struct SidebarGlassListSectionSurface: ViewModifier {
+    var cornerRadius: CGFloat
+    var fallbackStroke: Color
+    @Environment(\.liquidGlassEnabled) private var liquidGlassEnabled
+
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *), liquidGlassEnabled {
+            content
+        } else {
+            content
+                .padding(8)
+                .background(
+                    .regularMaterial,
+                    in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                )
+                .overlay {
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .stroke(fallbackStroke, lineWidth: 1)
+                }
+        }
+    }
+}
+
+private struct EarlierCaptureBannerSurface: ViewModifier {
+    var tint: Color
+    var colorScheme: ColorScheme
+    var liquidGlassEnabled: Bool
+
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *), liquidGlassEnabled {
+            content.liquidGlass(
+                cornerRadius: 14,
+                isSelected: true,
+                tint: tint,
+                style: .card
+            )
+        } else {
+            content
+                .background(
+                    tint.opacity(colorScheme == .dark ? 0.13 : 0.08),
+                    in: RoundedRectangle(cornerRadius: 13, style: .continuous)
+                )
+                .overlay {
+                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                        .stroke(tint.opacity(colorScheme == .dark ? 0.28 : 0.18), lineWidth: 1)
+                }
+        }
+    }
+}
+
+private struct AdaptiveLocationGlassSurface: ViewModifier {
+    @Environment(\.liquidGlassEnabled) private var liquidGlassEnabled
+
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *), liquidGlassEnabled {
+            content.liquidGlass(cornerRadius: 20, style: .card)
+        } else {
+            content
+                .background {
+                    VisualEffectView(material: .selection, blendingMode: .withinWindow)
+                        .opacity(0.4)
+                        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                }
+                .overlay {
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .stroke(Color.white.opacity(0.05), lineWidth: 0.5)
+                }
+        }
+    }
+}
+
+private struct SidebarWindowRowSurface: ViewModifier {
+    var cornerRadius: CGFloat
+    var isSelected: Bool
+    var isHovered: Bool
+    var tint: Color
+    var liquidGlassEnabled: Bool
+
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *), liquidGlassEnabled {
+            content.liquidGlass(
+                cornerRadius: cornerRadius,
+                isSelected: isSelected,
+                tint: tint,
+                isHovered: isHovered,
+                keepsNativeRowSurfaceMounted: true
+            )
+        } else {
+            content
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(isSelected
+                              ? tint.opacity(0.18)
+                              : (isHovered ? Color.primary.opacity(0.06) : Color.clear))
+                )
+                .overlay {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .stroke(isSelected ? tint.opacity(0.4) : Color.clear, lineWidth: 1)
+                }
+        }
     }
 }
 
@@ -1819,6 +2051,7 @@ struct AutoLayoutRememberedDisplayRow: View {
     let entry: AutoSaveEntry
     let isSelected: Bool
     let isLive: Bool
+    var isViewingNonLiveLayout: Bool = false
     let themeColor: ThemeColor
 
     @State private var isHovered = false
@@ -1827,13 +2060,13 @@ struct AutoLayoutRememberedDisplayRow: View {
         let displayCount = ScreenFingerprint.from(key: entry.screenKey).displays.count
         let systemIcon = displayCount > 1 ? "display.2" : "display"
         let displayName = entry.readableScreenKey ?? ScreenFingerprint.from(key: entry.screenKey).readableName
-        let tint = isLive ? themeColor.color(seed: 0) : Color.primary
+        let tint = themeColor.color(seed: 0)
 
         HStack(spacing: 10) {
             Image(systemName: systemIcon)
                 .mainWindowSymbolAnimation(.wiggleByLayer, capturesClicks: false)
                 .font(.system(size: 16))
-                .foregroundStyle(isLive ? themeColor.color(seed: 0) : .secondary)
+                .foregroundStyle(tint)
                 .frame(width: 22)
 
             VStack(alignment: .leading, spacing: 2) {
@@ -1852,26 +2085,29 @@ struct AutoLayoutRememberedDisplayRow: View {
             ScreenLayoutThumbnail(
                 screenKey: entry.screenKey,
                 tint: tint,
-                isLive: isLive,
+                isLive: false,
                 isHighlighted: isSelected,
                 badgeStatus: isLive ? .live : nil
             )
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
         .liquidGlass(
             isSelected: isSelected,
-            prominent: isLive,
+            prominent: false,
             tint: themeColor.color(seed: 1),
-            isHovered: isHovered
+            isHovered: isHovered,
+            keepsNativeRowSurfaceMounted: true
         )
         .contentShape(Rectangle())
-        .mainWindowSymbolHoverRegion()
-        .onHover { hovering in
-            withAnimation(.easeOut(duration: 0.12)) {
+        .mainWindowSymbolHoverRegion(isHovered: isHovered)
+        .stableHoverRegion { hovering in
+            if isHovered != hovering {
                 isHovered = hovering
             }
         }
+        .opacity(isViewingNonLiveLayout && !isSelected && !isLive ? 0.62 : 1)
     }
 }
 
@@ -1882,6 +2118,8 @@ struct ThumbnailBringToFrontButton: View {
     @Environment(\.colorScheme) private var colorScheme
     let appLanguage: AppLanguage
     let isActive: Bool
+    let showsReplacementPreview: Bool
+    let onHoverChanged: (Bool) -> Void
     let action: () -> Void
 
     @State private var isButtonHovered = false
@@ -1908,10 +2146,18 @@ struct ThumbnailBringToFrontButton: View {
                     }
                     .shadow(color: Color.black.opacity(0.35), radius: 2, y: 1)
 
-                Image(systemName: "square.3.layers.3d.top.filled")
-                    .mainWindowSymbolAnimation(.wiggleByLayer, capturesClicks: false)
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(isActive ? activeAccentText : Color.white)
+                if showsReplacementPreview {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Color.red)
+                        .transition(.opacity)
+                } else {
+                    Image(systemName: "square.3.layers.3d.top.filled")
+                        .mainWindowSymbolAnimation(.wiggleByLayer, capturesClicks: false)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(isActive ? activeAccentText : Color.white)
+                        .transition(.opacity)
+                }
             }
             .frame(width: 22, height: 22)
             .contentShape(Circle())
@@ -1920,7 +2166,10 @@ struct ThumbnailBringToFrontButton: View {
         .buttonStyle(.plain)
         .mainWindowSymbolHoverRegion()
         .onHover { hovering in
-            withAnimation(.easeOut(duration: 0.12)) { isButtonHovered = hovering }
+            withAnimation(.easeOut(duration: 0.12)) {
+                isButtonHovered = hovering
+                onHoverChanged(hovering)
+            }
         }
         .help(isActive
               ? "Click to unset Bring to Front".localized(appLanguage)
@@ -1930,9 +2179,13 @@ struct ThumbnailBringToFrontButton: View {
 
 struct AutoLayoutSidebarWindowRow: View {
     @EnvironmentObject var manager: WindowManager
+    @Environment(\.liquidGlassEnabled) private var liquidGlassEnabled
     let record: WindowRecord
     let isSelected: Bool
+    var isDimmed: Bool = false
     var isSymphonyActive: Bool = false
+    let isPreviewingForegroundReplacement: Bool
+    let onBringToFrontButtonHoverChanged: (Bool) -> Void
     let themeColor: ThemeColor
     let appLanguage: AppLanguage
 
@@ -2014,7 +2267,9 @@ struct AutoLayoutSidebarWindowRow: View {
                 if isHovered || isForeground || isSymphonyActive {
                     ThumbnailBringToFrontButton(
                         appLanguage: appLanguage,
-                        isActive: isForeground
+                        isActive: isForeground,
+                        showsReplacementPreview: isPreviewingForegroundReplacement,
+                        onHoverChanged: onBringToFrontButtonHoverChanged
                     ) {
                         manager.setAutoLayoutForegroundApp(screenKey: screenKey, bundleID: appID)
                     }
@@ -2026,16 +2281,15 @@ struct AutoLayoutSidebarWindowRow: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(isSelected
-                      ? themeColor.color(seed: 0).opacity(0.18)
-                      : (isHovered ? Color.primary.opacity(0.06) : Color.clear))
+        .modifier(
+            SidebarWindowRowSurface(
+                cornerRadius: 10,
+                isSelected: isSelected,
+                isHovered: isHovered,
+                tint: themeColor.color(seed: 0),
+                liquidGlassEnabled: liquidGlassEnabled
+            )
         )
-        .overlay {
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(isSelected ? themeColor.color(seed: 0).opacity(0.4) : Color.clear, lineWidth: 1)
-        }
         .contentShape(Rectangle())
         .mainWindowSymbolHoverRegion()
         .onHover { hovering in
@@ -2043,5 +2297,33 @@ struct AutoLayoutSidebarWindowRow: View {
                 isHovered = hovering
             }
         }
+        .opacity(isDimmed ? 0.48 : 1)
+    }
+}
+
+private struct AutoLayoutReturnToLatestButton: View {
+    let tint: Color
+    let appLanguage: AppLanguage
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Label {
+                Text("Return to Latest".localized(appLanguage))
+            } icon: {
+                Image(systemName: "arrow.uturn.backward")
+                    .mainWindowSymbolAnimation(.flip, capturesClicks: false)
+            }
+            .font(.system(size: 12, weight: .semibold))
+        }
+        .buttonStyle(.borderedProminent)
+        .mainWindowSymbolHoverRegion()
+        .controlSize(.small)
+        .tint(tint)
+        .coloredActionButtonEffect(
+            tint: tint,
+            shape: AnyShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        )
+        .accessibilityHint(Text("Show the newest automatic capture".localized(appLanguage)))
     }
 }

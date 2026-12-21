@@ -106,7 +106,7 @@ struct SettingsView: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var desktopToggleManager = DesktopToggleManager.shared
     @AppStorage("themeColor") private var themeColor: ThemeColor = .default
-    @AppStorage("minimalVisualAnimations") private var minimalVisualAnimations: Bool = true
+    @AppStorage("liquidGlassEnabled") private var visualEffectsEnabled: Bool = true
     @AppStorage("showNotchNotification") private var showNotchNotification: Bool = true
     @AppStorage("playNotificationSound") private var playNotificationSound: Bool = true
     @AppStorage("masterNotificationsEnabled") private var masterNotificationsEnabled: Bool = true
@@ -119,7 +119,6 @@ struct SettingsView: View {
     @State private var selectedCategory: SettingsCategory? = nil
     @State private var selectedNotificationChannel: NotificationChannel? = nil
     @State private var notificationCardFocusRequest: NotificationCardFocusRequest? = nil
-    @State private var showMenuBarIconStyle: Bool = false
     @State private var hasFinderPerm = false
     @State private var showingOnboarding = false
     @AppStorage("hasCompletedOnboarding") private var hasCompletedOnboarding: Bool = false
@@ -193,13 +192,15 @@ struct SettingsView: View {
             Text("Your location is used to tag your saved window layouts so you can easily identify where they were saved. To turn the coordinates into a street address, they are sent to Apple once per saved layout. Nothing is sent to the developer.".localized(appLanguage))
         }
         .minimalVisualAnimations()
-        .environment(\.minimalVisualAnimationsEnabled, minimalVisualAnimations)
+        .environment(\.minimalVisualAnimationsEnabled, !visualEffectsEnabled)
+        .environment(\.liquidGlassEnabled, visualEffectsEnabled)
         .appThemeColorScheme(themeColor)
         .sheet(isPresented: $showingOnboarding) {
             OnboardingView {
                 showingOnboarding = false
                 hasCompletedOnboarding = true
             }
+            .environment(\.liquidGlassEnabled, visualEffectsEnabled)
             .fullVisualAnimations()
         }
     }
@@ -304,20 +305,6 @@ struct SettingsView: View {
                 insertion: .move(edge: appLanguage == .hebrew ? .leading : .trailing).combined(with: .opacity),
                 removal: .move(edge: appLanguage == .hebrew ? .leading : .trailing).combined(with: .opacity)
             ))
-        } else if category == .appearance, showMenuBarIconStyle {
-            // Third-level: Menu Bar Icon Style detail (pushes from Appearance)
-            MenuBarIconDetailView(
-                appLanguage: appLanguage,
-                themeColor: themeColor
-            ) {
-                withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
-                    showMenuBarIconStyle = false
-                }
-            }
-            .transition(.asymmetric(
-                insertion: .move(edge: appLanguage == .hebrew ? .leading : .trailing).combined(with: .opacity),
-                removal: .move(edge: appLanguage == .hebrew ? .leading : .trailing).combined(with: .opacity)
-            ))
         } else {
             VStack(spacing: 0) {
                 // Top iOS Navigation Bar with Back Button
@@ -325,7 +312,6 @@ struct SettingsView: View {
                     Button {
                         withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
                             selectedNotificationChannel = nil
-                            showMenuBarIconStyle = false
                             selectedCategory = nil
                         }
                     } label: {
@@ -338,7 +324,7 @@ struct SettingsView: View {
                         .foregroundStyle(.primary)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
-                        .liquidGlass(cornerRadius: 16, style: .card)
+                        .liquidGlass(cornerRadius: 16, isInteractive: true, style: .clearCard)
                     }
                     .buttonStyle(.plain)
 
@@ -1190,22 +1176,18 @@ struct SettingsView: View {
                 Divider().padding(.horizontal, 12)
 
                 SettingsCheckbox(
-                    title: "Minimal Visual Animations",
-                    subtitle: "Use simple transitions for controls and layout previews",
-                    isOn: $minimalVisualAnimations
+                    title: "Visual Effects",
+                    subtitle: "Liquid Glass on macOS 26+ and full animations when on; minimal motion when off",
+                    isOn: $visualEffectsEnabled
                 )
 
                 Divider().padding(.horizontal, 12)
 
-                // ── Menu Bar Icon Style Nav Row ──────────────────────────────
-                MenuBarIconNavRow(appLanguage: appLanguage, themeColor: themeColor) {
-                    withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
-                        showMenuBarIconStyle = true
-                    }
-                }
-
             }
         }
+
+        // Menu Options and Menu Bar Icon Style sit directly on the Appearance page.
+        MenuBarIconSettingsSection(appLanguage: appLanguage, themeColor: themeColor)
 
         } // end VStack
     }
@@ -1509,7 +1491,9 @@ struct SettingsCategoryRow: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 12)
-            .liquidGlass(cornerRadius: 14, isHovered: isHovered, style: .card)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .liquidGlass(cornerRadius: 14, isHovered: isHovered, isInteractive: true, style: .clearCard)
+            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
@@ -1538,7 +1522,7 @@ struct SettingsSection<Content: View>: View {
 
             content
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .liquidGlass(style: .card)
+                .liquidGlass(cornerRadius: 14, style: .clearCard)
         }
     }
 }
@@ -1834,6 +1818,8 @@ struct SettingsFeatureTourSection: View {
     @Binding var showingOnboarding: Bool
     @ObservedObject private var desktopToggleManager = DesktopToggleManager.shared
     @AppStorage("appLanguage") private var appLanguage: AppLanguage = .auto
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.liquidGlassEnabled) private var liquidGlassEnabled
     @State private var activeSlideIndex: Int = 0
     @State private var timer: Timer? = nil
     @State private var isHovering: Bool = false
@@ -1854,6 +1840,18 @@ struct SettingsFeatureTourSection: View {
         }
     }
 
+    private var replayTourButtonLabel: some View {
+        HStack(spacing: 4) {
+            Image(systemName: "arrow.counterclockwise")
+                .font(.system(size: 9.5, weight: .bold))
+            Text("Replay Tour".localized(appLanguage))
+                .font(.system(size: 10, weight: .semibold, design: .rounded))
+        }
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3.5)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             // Header with dot indicator & controls
@@ -1872,16 +1870,19 @@ struct SettingsFeatureTourSection: View {
                 Button {
                     showingOnboarding = true
                 } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.counterclockwise")
-                            .font(.system(size: 9.5, weight: .bold))
-                        Text("Replay Tour".localized(appLanguage))
-                            .font(.system(size: 10, weight: .semibold, design: .rounded))
+                    if #available(macOS 26.0, *), liquidGlassEnabled {
+                        replayTourButtonLabel
+                            .glassEffect(
+                                .clear.tint(colorScheme == .dark ? Color.black.opacity(0.26) : Color.white.opacity(0.46)).interactive(),
+                                in: Capsule()
+                            )
+                            .overlay {
+                                LiquidGlassSpecularRim(isCapsule: true)
+                            }
+                    } else {
+                        replayTourButtonLabel
+                            .background(Color.primary.opacity(0.08), in: Capsule())
                     }
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3.5)
-                    .background(Color.primary.opacity(0.08), in: Capsule())
                 }
                 .buttonStyle(.plain)
                 .help("Replay the onboarding walkthrough and setup guide".localized(appLanguage))
@@ -1922,7 +1923,7 @@ struct SettingsFeatureTourSection: View {
 
                     // Keep the caption distinct when animated content moves near it.
                     VStack(spacing: 0) {
-                        Text(slide.headline)
+                        let captionText = Text(slide.headline)
                             .font(.system(size: 11.5, weight: .semibold, design: .rounded))
                             .foregroundStyle(.primary)
                             .multilineTextAlignment(.center)
@@ -1930,7 +1931,14 @@ struct SettingsFeatureTourSection: View {
                             .padding(.horizontal, 10)
                             .padding(.vertical, 3)
                             .frame(maxWidth: .infinity)
-                            .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                        if #available(macOS 26.0, *), liquidGlassEnabled {
+                            captionText
+                                .liquidGlass(cornerRadius: 8, style: .nestedCard)
+                        } else {
+                            captionText
+                                .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        }
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.horizontal, 10)
@@ -1938,8 +1946,7 @@ struct SettingsFeatureTourSection: View {
                     .padding(.bottom, 10)
                 }
                 .frame(maxWidth: .infinity)
-                .liquidGlass(cornerRadius: 14, style: .card)
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .liquidGlass(cornerRadius: 14, style: .clearCard)
                 .onHover { hovering in
                     isHovering = hovering
                 }
@@ -2251,11 +2258,82 @@ struct CustomWebAppsManagementView: View {
 struct MenuBarIconSettingsSection: View {
     let appLanguage: AppLanguage
     let themeColor: ThemeColor
+    @ObservedObject private var manager = WindowManager.shared
     @ObservedObject private var iconManager = MenuBarIconManager.shared
 
     var body: some View {
-        VStack(spacing: 20) {
-            SettingsSection(title: "Menu Bar Icon Style".localized(appLanguage), icon: "menubar.rectangle") {
+        VStack(spacing: 18) {
+            menuOptionsSection
+            menuBarIconStyleSection
+        }
+    }
+
+    private var menuOptionsSection: some View {
+        SettingsSection(title: "Menu Options".localized(appLanguage), icon: "filemenu.and.selection") {
+            VStack(alignment: .leading, spacing: 14) {
+                MenuBarCaptureModePicker(
+                    appLanguage: appLanguage,
+                    showOnlyLatest: Binding(
+                        get: { manager.store.showOnlyLatestAutoCaptureInMenuBar },
+                        set: { newValue in
+                            manager.store.showOnlyLatestAutoCaptureInMenuBar = newValue
+                            manager.persist()
+                        }
+                    )
+                )
+
+                Divider().padding(.horizontal, 12)
+
+                VStack(alignment: .leading, spacing: 14) {
+                    SettingsToggle(
+                        title: "Group other apps in submenu",
+                        subtitle: "Keep the menu bar dropdown compact by placing background apps in a submenu",
+                        icon: "filemenu.and.selection",
+                        isOn: Binding(
+                            get: { manager.store.groupOtherAppsInSubmenu },
+                            set: { newValue in
+                                manager.store.groupOtherAppsInSubmenu = newValue
+                                manager.persist()
+                            }
+                        )
+                    )
+
+                    // Menu preview tip
+                    let menuPreviewImage: NSImage? = NSImage(contentsOfFile: Bundle.main.bundlePath + "/Contents/Resources/MenuDropdownPreview.png")
+                        ?? NSImage(contentsOfFile: "/Applications/RememberMyWindows/WindowLayout/MenuDropdownPreview.png")
+                    if let img = menuPreviewImage {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 5) {
+                                Image(systemName: "info.circle")
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                Text("Preview — how your menu looks".localized(appLanguage))
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Image(nsImage: img)
+                                .resizable()
+                                .interpolation(.high)
+                                .antialiased(true)
+                                .scaledToFit()
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.5)
+                                }
+                                .shadow(color: .black.opacity(0.18), radius: 6, x: 0, y: 3)
+                        }
+                        .padding(.top, 4)
+                    }
+                }
+                .autoLayoutDisabled(manager.store.autoSaveEnabled, appLanguage: appLanguage)
+            }
+            .padding(14)
+        }
+    }
+
+    private var menuBarIconStyleSection: some View {
+        SettingsSection(title: "Menu Bar Icon Style".localized(appLanguage), icon: "menubar.rectangle") {
             VStack(alignment: .leading, spacing: 14) {
                 HStack(alignment: .center, spacing: 12) {
                     Text("Choose the resting and active icons shown in the macOS status bar".localized(appLanguage))
@@ -2480,186 +2558,292 @@ struct MenuBarIconSettingsSection: View {
                 icon: "paintpalette",
                 isOn: $iconManager.matchThemeColor
             )
+
+            SettingsToggle(
+                title: "Flash Menu Bar Icon for New Captures",
+                subtitle: "Only for Auto Layout rows with blue moves or green launches",
+                icon: "bolt.fill",
+                isOn: $iconManager.flashOnAutoLayoutMoveOrLaunch
+            )
         }
         .padding(14)
         }
-
-        // Separate Card for Menu Options
-        SettingsSection(title: "Menu Options".localized(appLanguage), icon: "filemenu.and.selection") {
-            VStack(alignment: .leading, spacing: 14) {
-                SettingsToggle(
-                    title: "Group other apps in submenu",
-                    subtitle: "Keep the menu bar dropdown compact by placing background apps in a submenu",
-                    icon: "filemenu.and.selection",
-                    isOn: Binding(
-                        get: { WindowManager.shared.store.groupOtherAppsInSubmenu },
-                        set: { newValue in
-                            WindowManager.shared.store.groupOtherAppsInSubmenu = newValue
-                            WindowManager.shared.persist()
-                        }
-                    )
-                )
-
-                // Menu preview tip
-                let menuPreviewImage: NSImage? = NSImage(contentsOfFile: Bundle.main.bundlePath + "/Contents/Resources/MenuDropdownPreview.png")
-                    ?? NSImage(contentsOfFile: "/Applications/RememberMyWindows/WindowLayout/MenuDropdownPreview.png")
-                if let img = menuPreviewImage {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 5) {
-                            Image(systemName: "info.circle")
-                                .font(.system(size: 10, weight: .medium))
-                                .foregroundStyle(.secondary)
-                            Text("Preview — how your menu looks".localized(appLanguage))
-                                .font(.system(size: 10, weight: .medium))
-                                .foregroundStyle(.secondary)
-                        }
-                        Image(nsImage: img)
-                            .resizable()
-                            .interpolation(.high)
-                            .antialiased(true)
-                            .scaledToFit()
-                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            .overlay {
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.5)
-                            }
-                            .shadow(color: .black.opacity(0.18), radius: 6, x: 0, y: 3)
-                    }
-                    .padding(.top, 4)
-                }
-            }
-            .padding(14)
-        }
-        }
     }
 }
 
-// MARK: - Menu Bar Icon Nav Row (inside Appearance card)
+// MARK: - Menu Bar Capture Mode Picker (Capture List Hover vs Latest Capture Preview)
 
-struct MenuBarIconNavRow: View {
+private struct MenuBarCaptureModePicker: View {
     let appLanguage: AppLanguage
-    let themeColor: ThemeColor
-    let action: () -> Void
-
-    @ObservedObject private var iconManager = MenuBarIconManager.shared
-    @State private var isHovered = false
+    @Binding var showOnlyLatest: Bool
 
     var body: some View {
-        Button(action: action) {
-            HStack(spacing: 12) {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                Image(systemName: "menubar.dock.rectangle")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                    .frame(width: 24)
 
-                // Icon: tinted square matching the notification channel row style
-                ZStack {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color.accentColor.opacity(0.18))
-                    Image(systemName: "menubar.rectangle")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(Color.accentColor)
-                }
-                .frame(width: 32, height: 32)
-
-                // Label + subtitle (currently selected preset name)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Menu Bar".localized(appLanguage))
+                    Text("Menu Bar Captures".localized(appLanguage))
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.primary)
-                    Text(iconManager.selectedPreset.displayName.localized(appLanguage))
+                    Text("Older Auto Layout captures stay in history even in Latest Capture Preview mode".localized(appLanguage))
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
                 }
+            }
 
-                Spacer()
+            let columns = [
+                GridItem(.flexible(), spacing: 12),
+                GridItem(.flexible(), spacing: 12)
+            ]
 
-                // Mini resting + action icon preview
-                let displayColor = iconManager.matchThemeColor
-                    ? themeColor.color(seed: 0)
-                    : Color.primary
-
-                HStack(spacing: 4) {
-                    ForEach([
-                        (iconManager.selectedPreset.defaultRestingSymbol, false),
-                        (iconManager.selectedPreset.defaultActionSymbol,  true)
-                    ], id: \.0) { symbolName, isAction in
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .fill(Color.primary.opacity(isAction ? 0.07 : 0.04))
-                                .frame(width: 22, height: 18)
-                            Image(systemName: symbolName)
-                                .font(.system(size: 10))
-                                .foregroundStyle(displayColor)
-                        }
+            LazyVGrid(columns: columns, spacing: 12) {
+                modeCard(
+                    title: "Capture List Hover",
+                    subtitle: "Default · Recent captures list",
+                    isSelected: !showOnlyLatest,
+                    isLatestPreview: false
+                ) {
+                    withAnimation(.spring(response: 0.25, dampingFraction: 0.78)) {
+                        showOnlyLatest = false
                     }
                 }
 
-                Image(systemName: appLanguage == .hebrew ? "chevron.left" : "chevron.right")
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundStyle(.tertiary)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .contentShape(Rectangle())
-            .background {
-                if isHovered {
-                    RoundedRectangle(cornerRadius: 8)
-                        .fill(Color.primary.opacity(0.04))
-                        .padding(4)
+                modeCard(
+                    title: "Latest Capture Preview",
+                    subtitle: "Inline layout preview",
+                    isSelected: showOnlyLatest,
+                    isLatestPreview: true
+                ) {
+                    withAnimation(.spring(response: 0.25, dampingFraction: 0.78)) {
+                        showOnlyLatest = true
+                    }
                 }
             }
+        }
+    }
+
+    private func modeCard(
+        title: String,
+        subtitle: String,
+        isSelected: Bool,
+        isLatestPreview: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(isSelected ? Color.accentColor : Color.secondary.opacity(0.6))
+                        .padding(.top, 1)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(title.localized(appLanguage))
+                            .font(.system(size: 12.5, weight: .bold))
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text(subtitle.localized(appLanguage))
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Spacer(minLength: 0)
+                }
+
+                menuMockup(isLatestPreview: isLatestPreview)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .opacity(isSelected ? 1.0 : 0.72)
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(isSelected ? Color.accentColor.opacity(0.10) : Color.primary.opacity(0.025))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(
+                        isSelected ? Color.accentColor : Color.primary.opacity(0.10),
+                        lineWidth: isSelected ? 1.75 : 1
+                    )
+            )
         }
         .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
     }
-}
 
-// MARK: - Menu Bar Icon Detail View (third-level push panel)
+    private func menuMockup(isLatestPreview: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 4) {
+                RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                    .fill(Color.accentColor.opacity(0.85))
+                    .frame(width: 8, height: 8)
+                Text("Open RememberMyWindows")
+                    .font(.system(size: isLatestPreview ? 7.5 : 8, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.82)
+                Spacer(minLength: 3)
+                Text("⌘O")
+                    .font(.system(size: 7))
+                    .foregroundStyle(.white.opacity(0.45))
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 5)
 
-struct MenuBarIconDetailView: View {
-    let appLanguage: AppLanguage
-    let themeColor: ThemeColor
-    let onBack: () -> Void
+            Divider().overlay(Color.white.opacity(0.10))
 
-    var body: some View {
-        VStack(spacing: 0) {
-            // Navigation Bar
-            HStack(spacing: 12) {
-                Button(action: onBack) {
-                    HStack(spacing: 5) {
-                        Image(systemName: appLanguage == .hebrew ? "chevron.right" : "chevron.left")
-                            .font(.system(size: 12, weight: .bold))
-                        Text("Appearance".localized(appLanguage))
-                            .font(.system(size: 13, weight: .semibold))
-                    }
-                    .foregroundStyle(.primary)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .liquidGlass(cornerRadius: 16, style: .card)
+            Text("Recent Auto Captures".localized(appLanguage))
+                .font(.system(size: 7, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.48))
+                .padding(.horizontal, 7)
+                .padding(.top, 5)
+                .padding(.bottom, 3)
+
+            if isLatestPreview {
+                latestPreviewMockup
+                    .padding(.horizontal, 7)
+                    .padding(.bottom, 6)
+            } else {
+                VStack(alignment: .leading, spacing: 4) {
+                    mockupRow(color: .blue, symbol: "rectangle.and.arrow.up.right.and.arrow.down.left", text: "Latest (7m ago) · 9 windows")
+                    mockupRow(color: .blue, symbol: "rectangle.and.arrow.up.right.and.arrow.down.left", text: "7m ago · 9 windows")
+                    mockupRow(color: .green, badge: "1+", text: "7m ago · 9 windows")
+                    mockupRow(color: .green, badge: "1+", text: "32m ago · 9 windows")
+                    mockupRow(color: .orange, symbol: "clock.arrow.circlepath", text: "33m ago · 9 windows")
                 }
-                .buttonStyle(.plain)
+                .padding(.horizontal, 7)
+                .padding(.bottom, 6)
+            }
 
-                Spacer()
+            Divider().overlay(Color.white.opacity(0.10))
 
-                HStack(spacing: 8) {
-                    Image(systemName: "menubar.rectangle")
-                        .foregroundStyle(Color.accentColor)
-                        .font(.system(size: 15, weight: .semibold))
-                    Text("Menu Bar".localized(appLanguage))
-                        .font(.system(size: 15, weight: .bold))
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.down.circle")
+                        .font(.system(size: 7))
+                        .foregroundStyle(.white.opacity(0.6))
+                    Text("Check for Updates...")
+                        .font(.system(size: 7.5))
+                        .foregroundStyle(.white.opacity(0.8))
+                        .lineLimit(1)
+                }
+                HStack(spacing: 4) {
+                    Image(systemName: "power")
+                        .font(.system(size: 7))
+                        .foregroundStyle(.white.opacity(0.6))
+                    Text("Quit")
+                        .font(.system(size: 7.5))
+                        .foregroundStyle(.white.opacity(0.8))
+                    Spacer(minLength: 4)
+                    Text("⌘Q")
+                        .font(.system(size: 7))
+                        .foregroundStyle(.white.opacity(0.45))
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 16)
-            .padding(.bottom, 12)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 5)
+        }
+        .frame(maxWidth: .infinity, minHeight: 154, maxHeight: 154, alignment: .topLeading)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color(red: 0.13, green: 0.13, blue: 0.14))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.75)
+        )
+        .shadow(color: .black.opacity(0.22), radius: 5, x: 0, y: 2)
+    }
 
-            Divider()
+    private func mockupRow(color: Color, symbol: String? = nil, badge: String? = nil, text: String) -> some View {
+        HStack(spacing: 5) {
+            if let badge {
+                Text(badge)
+                    .font(.system(size: 7, weight: .heavy))
+                    .foregroundStyle(color)
+                    .frame(width: 11, alignment: .center)
+            } else if let symbol {
+                Image(systemName: symbol)
+                    .font(.system(size: 7.5, weight: .semibold))
+                    .foregroundStyle(color)
+                    .frame(width: 11, alignment: .center)
+            }
+            Text(text)
+                .font(.system(size: 8))
+                .foregroundStyle(.white.opacity(0.88))
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+            Spacer(minLength: 2)
+            Image(systemName: "chevron.right")
+                .font(.system(size: 6.5, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.4))
+        }
+    }
 
-            ScrollView {
-                VStack(spacing: 20) {
-                    MenuBarIconSettingsSection(appLanguage: appLanguage, themeColor: themeColor)
-                }
-                .padding(20)
+    private var latestPreviewMockup: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 4) {
+                Image(systemName: "clock.arrow.circlepath")
+                    .font(.system(size: 7.5, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                Text("Latest (just now)")
+                    .font(.system(size: 7.5, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                Spacer(minLength: 2)
+                Text("12 windows")
+                    .font(.system(size: 7))
+                    .foregroundStyle(.white.opacity(0.6))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+
+            ZStack {
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .fill(Color.black.opacity(0.42))
+                    .frame(height: 54)
+
+                // Background window silhouette
+                RoundedRectangle(cornerRadius: 2, style: .continuous)
+                    .fill(Color(red: 0.08, green: 0.14, blue: 0.25))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 2, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5)
+                    )
+                    .frame(width: 34, height: 26)
+                    .offset(x: 0, y: 10)
+
+                // Highlighted newly added / active window
+                RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                    .fill(Color.green.opacity(0.18))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                            .strokeBorder(Color.green.opacity(0.85), lineWidth: 1)
+                    )
+                    .frame(width: 60, height: 28)
+                    .offset(x: 3, y: -5)
+
+                // Overlapping window
+                RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                    .fill(Color.teal.opacity(0.32))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                            .strokeBorder(Color.teal.opacity(0.7), lineWidth: 0.75)
+                    )
+                    .frame(width: 46, height: 28)
+                    .offset(x: -4, y: -5)
             }
         }
+        .padding(5)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(Color.white.opacity(0.05))
+        )
     }
 }
 
@@ -2668,100 +2852,78 @@ struct MenuBarIconDetailView: View {
 struct SoundPickerButton: View {
     @Binding var selectedSoundName: String
     let appLanguage: AppLanguage
-    var fontSize: CGFloat = 12
+    var fontSize: CGFloat = 11.5
     var horizontalPadding: CGFloat = 8
     var verticalPadding: CGFloat = 4
     var cornerRadius: CGFloat = 6
+    var volume: Float = 1.0
     var onSelected: ((SystemSound) -> Void)? = nil
 
-    private func stepSound(delta: Int) {
-        let all = SystemSound.allCases
-        guard !all.isEmpty else { return }
-        let currentIndex = all.firstIndex(where: { $0.rawValue == selectedSoundName }) ?? 0
-        let newIndex = (currentIndex + delta + all.count) % all.count
-        let nextSound = all[newIndex]
-        selectedSoundName = nextSound.rawValue
-        onSelected?(nextSound)
-        nextSound.play()
-    }
+    @State private var isPopoverPresented = false
+    @State private var stagedSoundName: String = ""
+    @State private var isHovered = false
 
     var body: some View {
-        HStack(spacing: 4) {
-            // Previous Sound Stepper
-            Button {
-                stepSound(delta: -1)
-            } label: {
-                Image(systemName: "chevron.left")
-                    .font(.system(size: max(8, fontSize - 3), weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: fontSize + 4, height: fontSize + 8)
-                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 4))
+        Button {
+            stagedSoundName = selectedSoundName
+            isPopoverPresented.toggle()
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "speaker.wave.2.fill")
+                    .font(.system(size: max(8, fontSize - 2.5), weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+
+                let display = (SystemSound(rawValue: selectedSoundName)?.displayName ?? selectedSoundName).localized(appLanguage)
+                Text(display)
+                    .font(.system(size: fontSize, weight: .medium))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Spacer(minLength: 4)
+
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: max(7.5, fontSize - 3.5), weight: .semibold))
+                    .foregroundStyle(.secondary.opacity(0.8))
             }
-            .buttonStyle(.plain)
-            .help("Previous sound (‹)".localized(appLanguage))
-
-            // Main Sound Selector & Dropdown Menu
-            Menu {
-                ForEach(SystemSoundCategory.allCases) { category in
-                    Section(category.rawValue.localized(appLanguage)) {
-                        ForEach(SystemSound.allCases.filter { $0.category == category }) { sound in
-                            Button {
-                                selectedSoundName = sound.rawValue
-                                onSelected?(sound)
-                                sound.play()
-                            } label: {
-                                HStack {
-                                    Text(sound.displayName.localized(appLanguage))
-                                    if selectedSoundName == sound.rawValue {
-                                        Image(systemName: "checkmark")
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "speaker.wave.2.fill")
-                        .font(.system(size: max(8, fontSize - 3), weight: .semibold))
-                        .foregroundStyle(Color.accentColor)
-
-                    let display = (SystemSound(rawValue: selectedSoundName)?.displayName ?? selectedSoundName).localized(appLanguage)
-                    Text(display)
-                        .font(.system(size: fontSize, weight: .medium))
-                        .lineLimit(1)
-
-                    Spacer(minLength: 4)
-
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: max(7.5, fontSize - 3.5), weight: .semibold))
-                        .foregroundStyle(.secondary.opacity(0.8))
-                }
-                .padding(.horizontal, horizontalPadding)
-                .padding(.vertical, verticalPadding)
-                .frame(width: 165)
-                .background(
-                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .fill(Color.primary.opacity(0.06))
-                )
-            }
-            .menuStyle(.borderlessButton)
-            .frame(width: 165)
-
-            // Next Sound Stepper
-            Button {
-                stepSound(delta: 1)
-            } label: {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: max(8, fontSize - 3), weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: fontSize + 4, height: fontSize + 8)
-                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 4))
-            }
-            .buttonStyle(.plain)
-            .help("Next sound (›)".localized(appLanguage))
+            .padding(.horizontal, horizontalPadding)
+            .padding(.vertical, verticalPadding)
+            .frame(minWidth: 155, maxWidth: 185)
+            .background(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(isPopoverPresented ? Color.accentColor.opacity(0.14) : (isHovered ? Color.primary.opacity(0.08) : Color.primary.opacity(0.045)))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .stroke(isPopoverPresented ? Color.accentColor.opacity(0.45) : (isHovered ? Color.primary.opacity(0.12) : Color.clear), lineWidth: 0.8)
+            )
         }
-        .frame(width: 215, alignment: .trailing)
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .popover(isPresented: $isPopoverPresented, arrowEdge: .bottom) {
+            SoundLibraryPopoverContentView(
+                stagedSoundName: $stagedSoundName,
+                volume: volume,
+                appLanguage: appLanguage
+            )
+            .onDisappear {
+                commitStagedSound()
+            }
+        }
+        .onChange(of: isPopoverPresented) { _, isPresented in
+            if !isPresented {
+                commitStagedSound()
+            } else {
+                stagedSoundName = selectedSoundName
+            }
+        }
+    }
+
+    private func commitStagedSound() {
+        guard !stagedSoundName.isEmpty, stagedSoundName != selectedSoundName else { return }
+        selectedSoundName = stagedSoundName
+        if let sound = SystemSound(rawValue: stagedSoundName) {
+            onSelected?(sound)
+        }
     }
 }
 
@@ -3038,7 +3200,7 @@ struct NotificationChannelDetailView: View {
                     .foregroundStyle(.primary)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
-                    .liquidGlass(cornerRadius: 16, style: .card)
+                    .liquidGlass(cornerRadius: 16, isInteractive: true, style: .clearCard)
                 }
                 .buttonStyle(.plain)
 
@@ -3065,8 +3227,6 @@ struct NotificationChannelDetailView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(spacing: 18) {
-                        vorssaintCoexistenceCard
-
                         // Events Section: distinct interactive cards
                         VStack(alignment: .leading, spacing: 12) {
                             HStack(spacing: 6) {
@@ -3292,6 +3452,8 @@ struct NotificationChannelDetailView: View {
                             }
                         }
 
+                        vorssaintCoexistenceCard
+
                         // ── Sound Volume + Library Card (below Events) ───────
                         VStack(alignment: .leading, spacing: 0) {
                             Label("Sound Volume".localized(appLanguage), systemImage: "speaker.wave.2.fill")
@@ -3422,15 +3584,9 @@ struct NotificationChannelDetailView: View {
                             }
                             .padding(12)
                             .animation(.easeInOut(duration: 0.25), value: isAutoVolume)
-
-                            Divider()
-                                .padding(.horizontal, 12)
-
-                            InlineSoundLibraryView(appLanguage: appLanguage)
-                                .padding(12)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .liquidGlass(style: .card)
+                        .liquidGlass(cornerRadius: 14, style: .clearCard)
                     }
                     .padding(20)
                 }
@@ -3574,7 +3730,7 @@ struct NotificationChannelDetailView: View {
                 .padding(14)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .liquidGlass(style: .card)
+            .liquidGlass(cornerRadius: 14, style: .clearCard)
         }
     }
 
@@ -3647,6 +3803,7 @@ private struct EventCardView: View {
 
     @AppStorage("masterNotificationsEnabled") private var masterNotificationsEnabled: Bool = true
     @AppStorage("showNotchNotification") private var showNotchNotification: Bool = true
+    @Environment(\.liquidGlassEnabled) private var liquidGlassEnabled
 
     @State private var isHovered = false
     @State private var hoverWorkItem: DispatchWorkItem?
@@ -4044,7 +4201,11 @@ private struct EventCardView: View {
                                     fontSize: 11.5,
                                     horizontalPadding: 8,
                                     verticalPadding: 4,
-                                    cornerRadius: 6
+                                    cornerRadius: 6,
+                                    volume: channel == .notch ? manager.effectiveNotchSoundVolume : manager.effectiveSystemSoundVolume,
+                                    onSelected: { _ in
+                                        manager.persist()
+                                    }
                                 )
 
                                 // Quick sound test button right in the row
@@ -4134,22 +4295,21 @@ private struct EventCardView: View {
                 .grayscale(isDisabled ? 1.0 : 0.0)
             }
         }
-        .background(
-            ZStack {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(Color(NSColor.controlBackgroundColor).opacity(isDisabled ? 0.35 : (isHovered ? 0.85 : 0.65)))
-                if isDisabled {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(Color.black.opacity(0.42))
-                }
-            }
+        .modifier(
+            EventCardGlassSurface(
+                isOn: isOn,
+                isHovered: isHovered,
+                isDisabled: isDisabled,
+                isHighlighted: isHighlighted,
+                activeColor: activeColor,
+                borderColor: borderColor,
+                borderWidth: borderWidth,
+                shadowColor: shadowColor,
+                shadowRadius: shadowRadius,
+                shadowY: shadowY,
+                liquidGlassEnabled: liquidGlassEnabled
+            )
         )
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(borderColor, lineWidth: borderWidth)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .shadow(color: shadowColor, radius: shadowRadius, y: shadowY)
         .offset(y: (isHovered && isOn && !isDisabled) ? -1.5 : 0)
         .animation(.spring(response: 0.3, dampingFraction: 0.75), value: isHovered)
         .animation(.spring(response: 0.3, dampingFraction: 0.8), value: isOn)
@@ -4197,6 +4357,50 @@ private struct EventCardView: View {
     }
 }
 
+private struct EventCardGlassSurface: ViewModifier {
+    let isOn: Bool
+    let isHovered: Bool
+    let isDisabled: Bool
+    let isHighlighted: Bool
+    let activeColor: Color
+    let borderColor: Color
+    let borderWidth: CGFloat
+    let shadowColor: Color
+    let shadowRadius: CGFloat
+    let shadowY: CGFloat
+    let liquidGlassEnabled: Bool
+
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *), liquidGlassEnabled, !isDisabled, !isHighlighted {
+            content.liquidGlass(
+                cornerRadius: 12,
+                isSelected: isOn,
+                tint: activeColor,
+                isHovered: isHovered,
+                style: .clearCard
+            )
+        } else {
+            content
+                .background(
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(Color(NSColor.controlBackgroundColor).opacity(isDisabled ? 0.35 : (isHovered ? 0.85 : 0.65)))
+                        if isDisabled {
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(Color.black.opacity(0.42))
+                        }
+                    }
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(borderColor, lineWidth: borderWidth)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .shadow(color: shadowColor, radius: shadowRadius, y: shadowY)
+        }
+    }
+}
+
 private struct FocusCardFlipModifier: ViewModifier {
     let angle: Double
 
@@ -4212,10 +4416,13 @@ private struct FocusCardFlipModifier: ViewModifier {
     }
 }
 
-// MARK: - Inline Sound Library Section (used inside each channel detail view)
+// MARK: - Sound Library Popover Content View
 
-struct InlineSoundLibraryView: View {
+struct SoundLibraryPopoverContentView: View {
+    @Binding var stagedSoundName: String
+    var volume: Float = 1.0
     let appLanguage: AppLanguage
+    var onPlaySound: ((SystemSound) -> Void)? = nil
 
     @State private var selectedCategory: SystemSoundCategory? = nil
     @State private var activePlayingSound: String? = nil
@@ -4236,7 +4443,8 @@ struct InlineSoundLibraryView: View {
 
     private func playSound(_ sound: SystemSound) {
         activePlayingSound = sound.rawValue
-        sound.play()
+        stagedSoundName = sound.rawValue
+        WindowManager.shared.previewSound(named: sound.rawValue, volume: volume)
         playingTimer?.invalidate()
         playingTimer = Timer.scheduledTimer(withTimeInterval: 2.2, repeats: false) { _ in
             DispatchQueue.main.async {
@@ -4245,6 +4453,7 @@ struct InlineSoundLibraryView: View {
                 }
             }
         }
+        onPlaySound?(sound)
     }
 
     private func playRandomSound() {
@@ -4330,21 +4539,55 @@ struct InlineSoundLibraryView: View {
                         }
                     }
                 }
+                .padding(.horizontal, 2)
             }
 
             // Sound tiles grid
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
-                ForEach(filteredSounds) { sound in
-                    SoundboardTile(
-                        sound: sound,
-                        isPlaying: activePlayingSound == sound.rawValue,
-                        appLanguage: appLanguage
-                    ) {
-                        playSound(sound)
+            ScrollViewReader { scrollProxy in
+                ScrollView(.vertical, showsIndicators: true) {
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+                        ForEach(filteredSounds) { sound in
+                            SoundboardTile(
+                                sound: sound,
+                                isSelected: stagedSoundName == sound.rawValue,
+                                isPlaying: activePlayingSound == sound.rawValue,
+                                appLanguage: appLanguage
+                            ) {
+                                playSound(sound)
+                            }
+                            .id(sound.rawValue)
+                        }
+                    }
+                    .padding(.trailing, 4)
+                    .padding(.vertical, 2)
+                }
+                .frame(maxHeight: .infinity)
+                .onAppear {
+                    if !stagedSoundName.isEmpty {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                scrollProxy.scrollTo(stagedSoundName, anchor: .center)
+                            }
+                        }
                     }
                 }
             }
         }
+        .padding(14)
+        .frame(width: 430, height: 380)
+        .onDisappear {
+            playingTimer?.invalidate()
+            playingTimer = nil
+        }
+    }
+}
+
+// Backwards compatibility wrapper
+struct InlineSoundLibraryView: View {
+    let appLanguage: AppLanguage
+    @State private var dummySound = ""
+    var body: some View {
+        SoundLibraryPopoverContentView(stagedSoundName: $dummySound, appLanguage: appLanguage)
     }
 }
 
@@ -4417,6 +4660,7 @@ struct CategoryPill: View {
 
 struct SoundboardTile: View {
     let sound: SystemSound
+    var isSelected: Bool = false
     let isPlaying: Bool
     let appLanguage: AppLanguage
     let onPlay: () -> Void
@@ -4429,7 +4673,7 @@ struct SoundboardTile: View {
                 // Sound Emoji / Icon badge
                 ZStack {
                     Circle()
-                        .fill(isPlaying ? Color.accentColor : Color.primary.opacity(0.06))
+                        .fill(isPlaying || isSelected ? Color.accentColor : Color.primary.opacity(0.06))
                         .frame(width: 32, height: 32)
                     Text(sound.emoji)
                         .font(.system(size: 16))
@@ -4439,8 +4683,8 @@ struct SoundboardTile: View {
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(sound.displayName.localized(appLanguage))
-                        .font(.system(size: 11.5, weight: isPlaying ? .bold : .medium))
-                        .foregroundStyle(isPlaying ? Color.accentColor : .primary)
+                        .font(.system(size: 11.5, weight: (isPlaying || isSelected) ? .bold : .medium))
+                        .foregroundStyle(isPlaying || isSelected ? Color.accentColor : .primary)
                         .lineLimit(1)
                         .truncationMode(.tail)
 
@@ -4457,17 +4701,22 @@ struct SoundboardTile: View {
                         .font(.system(size: 11, weight: .bold))
                         .foregroundStyle(Color.accentColor)
                         .transition(.scale.combined(with: .opacity))
+                } else if isSelected {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                        .transition(.scale.combined(with: .opacity))
                 }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
             .background(
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(isPlaying ? Color.accentColor.opacity(0.12) : (isHovered ? Color.primary.opacity(0.05) : Color.primary.opacity(0.025)))
+                    .fill(isPlaying || isSelected ? Color.accentColor.opacity(0.12) : (isHovered ? Color.primary.opacity(0.05) : Color.primary.opacity(0.025)))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .stroke(isPlaying ? Color.accentColor.opacity(0.4) : (isHovered ? Color.primary.opacity(0.1) : Color.primary.opacity(0.05)), lineWidth: 0.8)
+                    .stroke(isPlaying || isSelected ? Color.accentColor.opacity(0.4) : (isHovered ? Color.primary.opacity(0.1) : Color.primary.opacity(0.05)), lineWidth: 0.8)
             )
         }
         .buttonStyle(.plain)

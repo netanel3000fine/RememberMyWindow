@@ -214,6 +214,7 @@ struct CaptureListPanel: View {
                         case .addedWindows(let n): badge = "🟢 added(\(n))"
                         case .sameWindowCount:     badge = "🔵 moved"
                         case .history:             badge = "🟠 history"
+                        case .unchanged:           badge = "unchanged"
                         case .displayConnected:    badge = "🟣 conn"
                         case .displayDisconnected: badge = "🟣 disc"
                         }
@@ -295,6 +296,7 @@ struct CapturePresentationRow: View {
         case .addedWindows:                 return "🟢"
         case .sameWindowCount:              return "🔵"
         case .history:                      return "🟠"
+        case .unchanged:                    return "○"
         case .displayConnected:             return "🟣"
         case .displayDisconnected:          return "🟣"
         }
@@ -305,6 +307,7 @@ struct CapturePresentationRow: View {
         case .addedWindows(let n):          return "added(\(n))"
         case .sameWindowCount:              return "moved"
         case .history:                      return "history"
+        case .unchanged:                    return "unchanged"
         case .displayConnected:             return "conn"
         case .displayDisconnected:          return "disc"
         }

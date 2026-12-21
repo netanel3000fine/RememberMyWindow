@@ -42,6 +42,7 @@
 		A1000028 /* OnboardingMainWindow.png in Resources */ = {isa = PBXBuildFile; fileRef = A2000028 /* OnboardingMainWindow.png */; };
 		A1000029 /* MenuDropdownPreview.png in Resources */ = {isa = PBXBuildFile; fileRef = A2000029 /* MenuDropdownPreview.png */; };
 		A1000033 /* VorssaintAppIcon.png in Resources */ = {isa = PBXBuildFile; fileRef = A2000033 /* VorssaintAppIcon.png */; };
+		A1000035 /* LatestCaptureMenuPreview.png in Resources */ = {isa = PBXBuildFile; fileRef = A2000035 /* LatestCaptureMenuPreview.png */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -80,6 +81,7 @@
 		A2000028 /* OnboardingMainWindow.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = OnboardingMainWindow.png; sourceTree = "<group>"; };
 		A2000029 /* MenuDropdownPreview.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = MenuDropdownPreview.png; sourceTree = "<group>"; };
 		A2000033 /* VorssaintAppIcon.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = VorssaintAppIcon.png; sourceTree = "<group>"; };
+		A2000035 /* LatestCaptureMenuPreview.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = LatestCaptureMenuPreview.png; sourceTree = "<group>"; };
 		A3000001 /* RememberMyWindows.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = RememberMyWindows.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
@@ -139,6 +141,7 @@
 				A2000024 /* he.lproj */,
 				A2000028 /* OnboardingMainWindow.png */,
 				A2000029 /* MenuDropdownPreview.png */,
+				A2000035 /* LatestCaptureMenuPreview.png */,
 				A2000033 /* VorssaintAppIcon.png */,
 			);
 			path = WindowLayout;
@@ -218,6 +221,7 @@
 				A1000028 /* OnboardingMainWindow.png in Resources */,
 				A1000029 /* MenuDropdownPreview.png in Resources */,
 				A1000033 /* VorssaintAppIcon.png in Resources */,
+				A1000035 /* LatestCaptureMenuPreview.png in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -403,7 +407,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 15.9;
+				MARKETING_VERSION = 16.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.netanel.remembermywindows;
 				PRODUCT_NAME = RememberMyWindows;
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -436,7 +440,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 15.9;
+				MARKETING_VERSION = 16.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.netanel.remembermywindows;
 				PRODUCT_NAME = RememberMyWindows;
 				SWIFT_EMIT_LOC_STRINGS = YES;

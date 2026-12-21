@@ -13,10 +13,6 @@ struct RememberMyWindowsApp: App {
     @AppStorage("appLanguage") private var appLanguage: AppLanguage = .auto
 
     init() {
-        UserDefaults.standard.register(defaults: [
-            "minimalVisualAnimations": true
-        ])
-
         let langStr = UserDefaults.standard.string(forKey: "appLanguage") ?? "system"
         if langStr == "en" {
             UserDefaults.standard.set(["en"], forKey: "AppleLanguages")
@@ -308,6 +304,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         static let sharedMenuWidth: CGFloat = 270
         static var rootWidth: CGFloat { sharedMenuWidth }
         static var previewWidth: CGFloat { sharedMenuWidth }
+        static let maximumVisibleHistoryRows = 6
         static let windowListSubmenuWidth: CGFloat = 280
         static let leadingColumnWidth: CGFloat = 30
         static let submenuColumnWidth: CGFloat = 20
@@ -329,10 +326,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private var statusItem: NSStatusItem?
+    private var statusButtonFlashWorkItem: DispatchWorkItem?
     private var menu: NSMenu?
     private var lastFrontmostAppID: String?
     private var autoSaveMenuIconVariants: [ObjectIdentifier: (normal: NSImage, highlighted: NSImage)] = [:]
     private var autoSaveMenuMarqueeEntries: [ObjectIdentifier: AutoSaveMenuMarqueeEntry] = [:]
+    private var lastLoggedAutoSaveMenuMismatchSignature: String?
     private weak var highlightedAutoSaveMenuItem: NSMenuItem?
     private weak var activeAutoSaveMenuMarqueeItem: NSMenuItem?
     private var autoSaveMenuMarqueeStartWorkItem: DispatchWorkItem?
@@ -550,6 +549,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func setupStatusItem() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        WindowManager.shared.autoSaveStore?.onMenuCaptureRowAdded = { [weak self] entry in
+            self?.flashStatusButtonIfNeeded(for: entry)
+        }
 
         if let button = statusItem?.button {
             MenuBarIconManager.shared.bind(button: button)
@@ -661,12 +663,53 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.update()
     }
 
-    /// Tints and animates the menu bar button on left-click restore.
+    /// Briefly tints the menu bar button to signal an event.
     private func flashStatusButton() {
         guard let button = statusItem?.button else { return }
+        statusButtonFlashWorkItem?.cancel()
         button.contentTintColor = NSColor.controlAccentColor
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-            button.contentTintColor = nil
+        let resetWorkItem = DispatchWorkItem { [weak button] in
+            button?.contentTintColor = nil
+        }
+        statusButtonFlashWorkItem = resetWorkItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: resetWorkItem)
+    }
+
+    private func flashStatusButtonIfNeeded(for entry: AutoSaveEntry) {
+        let manager = WindowManager.shared
+        guard manager.store.autoSaveEnabled,
+              MenuBarIconManager.shared.flashOnAutoLayoutMoveOrLaunch,
+              let autoSaveStore = manager.autoSaveStore else { return }
+
+        let currentScreenKey = manager.currentFingerprint.key
+        guard entry.screenKey == currentScreenKey else { return }
+
+        let historyEntries = autoSaveStore.menuHistory().sorted {
+            if $0.capturedAt != $1.capturedAt {
+                return $0.capturedAt > $1.capturedAt
+            }
+            return $0.id.uuidString > $1.id.uuidString
+        }
+        let currentSetupEntries = historyEntries.filter { $0.screenKey == currentScreenKey }
+        guard currentSetupEntries.contains(where: { $0.id == entry.id }) else { return }
+
+        let latestEntryID = currentSetupEntries.first?.id
+        let captures = AutoLayoutCapturePresentation.make(
+            from: currentSetupEntries,
+            displayScreenKey: currentScreenKey,
+            currentScreenKey: currentScreenKey,
+            latestEntryID: latestEntryID
+        )
+        let maximumRows = manager.store.showOnlyLatestAutoCaptureInMenuBar
+            ? 1
+            : AutoSaveMenuLayout.maximumVisibleHistoryRows
+        guard let capture = captures.prefix(maximumRows).first(where: { $0.entry.id == entry.id }) else { return }
+
+        switch capture.changeIndicator {
+        case .sameWindowCount, .addedWindows(_):
+            flashStatusButton()
+        case .history, .unchanged, .displayConnected, .displayDisconnected:
+            break
         }
     }
 
@@ -689,6 +732,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard autoSaveMenuMarqueeEntries[ObjectIdentifier(item)] != nil else { return }
         activeAutoSaveMenuMarqueeItem = item
 
+        let itemID = ObjectIdentifier(item)
         let startWorkItem = DispatchWorkItem { [weak self, weak item] in
             guard let self,
                   let item,
@@ -698,12 +742,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.autoSaveMenuMarqueeTimer = Timer.scheduledTimer(
                 withTimeInterval: AutoSaveMenuLayout.marqueeInterval,
                 repeats: true
-            ) { [weak self, weak item] _ in
+            ) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self,
-                          let item,
-                          self.activeAutoSaveMenuMarqueeItem === item else { return }
-                    self.advanceAutoSaveMenuMarquee(for: item)
+                          let activeItem = self.activeAutoSaveMenuMarqueeItem,
+                          ObjectIdentifier(activeItem) == itemID else { return }
+                    self.advanceAutoSaveMenuMarquee(for: activeItem)
                 }
             }
         }
@@ -1122,12 +1166,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.addItem(NSMenuItem.separator())
         addCheckForUpdatesMenuItem(to: menu)
-        menu.addItem(makeVersionFooterMenuItem())
-
-        menu.addItem(NSMenuItem.separator())
         let quitItem = menu.addItem(withTitle: lz("Quit"), action: #selector(quitApp), keyEquivalent: "q")
         quitItem.image = menuSymbolImage("power")
         setRootMenuTitle(quitItem.title, on: quitItem)
+    }
+
+    private func menuDisplaySetupSummary(for screenKey: String) -> String {
+        let fingerprint = ScreenFingerprint.from(key: screenKey)
+        guard !fingerprint.displays.isEmpty else { return "no detected displays" }
+
+        return fingerprint.displays.map { display in
+            let displayID = display.uuid.map { String($0.suffix(4)) } ?? "screen-\(display.screenNumber)"
+            let displayName = display.name ?? "Display"
+            return "\(displayName) [\(displayID)] @\(display.originX),\(display.originY),\(display.width)x\(display.height)"
+        }.joined(separator: " + ")
     }
 
     private func setupAutoSaveMenu(_ menu: NSMenu) {
@@ -1155,18 +1207,50 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(headerItem)
 
         let currentScreenKey = WindowManager.shared.currentFingerprint.key
-        let captures = AutoLayoutCapturePresentation.make(
-            from: WindowManager.shared.autoSaveStore?.entries(forScreenKey: currentScreenKey) ?? [],
-            displayScreenKey: currentScreenKey,
-            currentScreenKey: currentScreenKey
-        )
-        let matchingEntries = captures.compactMap { capture -> (AutoLayoutCapturePresentation, LayoutSnapshot)? in
-            guard let snap = WindowManager.shared.snapshot(from: capture.entry) else { return nil }
-            return (capture, snap)
+        let historyEntries = (WindowManager.shared.autoSaveStore?.menuHistory() ?? []).sorted {
+            if $0.capturedAt != $1.capturedAt {
+                return $0.capturedAt > $1.capturedAt
+            }
+            return $0.id.uuidString > $1.id.uuidString
         }
+        let currentSetupEntries = historyEntries.filter { $0.screenKey == currentScreenKey }
+        let latestEntryID = currentSetupEntries.first?.id
+        let captures = AutoLayoutCapturePresentation.make(
+            from: currentSetupEntries,
+            displayScreenKey: currentScreenKey,
+            currentScreenKey: currentScreenKey,
+            latestEntryID: latestEntryID
+        )
+        let otherSetupEntries = historyEntries.filter { $0.screenKey != currentScreenKey }
+        let otherScreenKeys = Array(Set(otherSetupEntries.map(\.screenKey))).sorted()
+        if otherScreenKeys.isEmpty {
+            lastLoggedAutoSaveMenuMismatchSignature = nil
+        } else {
+            let mismatchSignature = ([currentScreenKey] + otherScreenKeys).joined(separator: "->")
+            if lastLoggedAutoSaveMenuMismatchSignature != mismatchSignature {
+                let currentSetup = menuDisplaySetupSummary(for: currentScreenKey)
+                let savedSetups = otherScreenKeys.map { screenKey in
+                    "\(menuDisplaySetupSummary(for: screenKey)) [\(screenKey)]"
+                }.joined(separator: "; ")
+                WindowManager.shared.log(
+                    "Menu history display-key mismatch: active setup [\(currentSetup)] [\(currentScreenKey)] has \(currentSetupEntries.count) capture(s); \(otherSetupEntries.count) capture(s) from other setup(s) [\(savedSetups)] are hidden.",
+                    level: .verbose,
+                    type: .debug
+                )
+                lastLoggedAutoSaveMenuMismatchSignature = mismatchSignature
+            }
+        }
+        let showOnlyLatest = WindowManager.shared.store.showOnlyLatestAutoCaptureInMenuBar
+        let maximumCaptureRows = showOnlyLatest
+            ? 1
+            : AutoSaveMenuLayout.maximumVisibleHistoryRows
+        let capturesToDisplay = Array(captures.prefix(maximumCaptureRows))
 
-        if matchingEntries.isEmpty {
-            let emptyItem = NSMenuItem(title: lz("No auto captures yet"), action: nil, keyEquivalent: "")
+        if capturesToDisplay.isEmpty {
+            let emptyTitle = historyEntries.isEmpty
+                ? lz("No auto captures yet")
+                : lz("No captures for this display setup")
+            let emptyItem = NSMenuItem(title: emptyTitle, action: nil, keyEquivalent: "")
             emptyItem.isEnabled = false
             setAutoSaveMenuTitle(emptyItem.title, on: emptyItem)
             menu.addItem(emptyItem)
@@ -1177,66 +1261,23 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let langStr = UserDefaults.standard.string(forKey: "appLanguage") ?? "system"
             let appLanguage = AppLanguage(rawValue: langStr) ?? .auto
 
-            for (capture, snap) in matchingEntries {
-                let entry = capture.entry
-                let title = capture.title(at: Date(), language: appLanguage)
-
-                let item = NSMenuItem(
-                    title: title,
-                    action: #selector(restoreAutoSaveEntry(_:)),
-                    keyEquivalent: ""
-                )
-                setAutoSaveMenuTitle(title, on: item)
-                item.representedObject = entry.id.uuidString
-
-                let indicator = capture.changeIndicator
-
-                let normalIcon: NSImage?
-                let highlightedIcon: NSImage?
-                switch indicator {
-                case .sameWindowCount:
-                    normalIcon = menuColoredSymbolImage(
-                        "rectangle.and.arrow.up.right.and.arrow.down.left",
-                        color: indicator.nsColor
-                    )
-                    highlightedIcon = menuColoredSymbolImage(
-                        "rectangle.and.arrow.up.right.and.arrow.down.left",
-                        color: .black
-                    )
-                case .addedWindows(let difference):
-                    normalIcon = menuAddedWindowsBadgeImage(difference, color: indicator.nsColor)
-                    highlightedIcon = menuAddedWindowsBadgeImage(difference, color: .black)
-                case .history:
-                    normalIcon = menuColoredSymbolImage("clock.arrow.circlepath", color: indicator.nsColor)
-                    highlightedIcon = menuColoredSymbolImage("clock.arrow.circlepath", color: .black)
-                case .displayConnected:
-                    normalIcon = menuColoredSymbolImage("display.2", color: indicator.nsColor)
-                    highlightedIcon = menuColoredSymbolImage("display.2", color: .black)
-                case .displayDisconnected:
-                    normalIcon = menuSymbolImage("laptopcomputer")
-                    highlightedIcon = menuSymbolImage("laptopcomputer")
-                }
-
-                item.image = normalIcon
-                if let normalIcon, let highlightedIcon {
-                    autoSaveMenuIconVariants[ObjectIdentifier(item)] = (
-                        normal: normalIcon,
-                        highlighted: highlightedIcon
-                    )
-                }
-
-                // Hover flyout showing the visual preview and its title-row restore action.
-                let previewMenu = NSMenu()
-                previewMenu.minimumWidth = AutoSaveMenuLayout.previewWidth
-                let previewMenuItem = NSMenuItem()
-                let entryID = entry.id
-
+            func makePreviewHostingView(
+                entryID: UUID,
+                snapshot: LayoutSnapshot,
+                indicator: AutoLayoutCaptureIndicator,
+                activityApps: [AutoLayoutCaptureAppIcon],
+                triggeringRecordIDs: Set<UUID>,
+                headerTitle: String? = nil,
+                expandsToMenuWidth: Bool = false
+            ) -> NSHostingView<AutoSavePreviewCardView> {
                 let previewView = AutoSavePreviewCardView(
-                    snapshot: snap,
+                    snapshot: snapshot,
                     menuWidth: AutoSaveMenuLayout.previewWidth,
                     indicator: indicator,
-                    activityApps: capture.activityApps,
-                    triggeringRecordIDs: capture.triggeringRecordIDs,
+                    activityApps: activityApps,
+                    triggeringRecordIDs: triggeringRecordIDs,
+                    headerTitle: headerTitle,
+                    expandsToMenuWidth: expandsToMenuWidth,
                     tint: tint,
                     language: appLanguage,
                     onRestore: {
@@ -1244,23 +1285,111 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         WindowManager.shared.restoreAutoLayout(entryID: entryID, showNotification: true)
                     }
                 )
-
                 let hostingView = NSHostingView(rootView: previewView)
                 hostingView.wantsLayer = true
                 hostingView.frame = CGRect(x: 0, y: 0, width: AutoSaveMenuLayout.previewWidth, height: 210)
-                previewMenuItem.view = hostingView
-                previewMenu.addItem(previewMenuItem)
+                if expandsToMenuWidth {
+                    hostingView.autoresizingMask = [.width]
+                }
+                return hostingView
+            }
 
-                item.submenu = previewMenu
-                menu.addItem(item)
+            if showOnlyLatest,
+               let capture = capturesToDisplay.first,
+               let snapshot = WindowManager.shared.snapshot(from: capture.entry) {
+                let previewMenuItem = NSMenuItem()
+                previewMenuItem.view = makePreviewHostingView(
+                    entryID: capture.entry.id,
+                    snapshot: snapshot,
+                    indicator: capture.changeIndicator,
+                    activityApps: capture.activityApps,
+                    triggeringRecordIDs: capture.triggeringRecordIDs,
+                    headerTitle: capture.ageTitle(at: Date(), language: appLanguage),
+                    expandsToMenuWidth: true
+                )
+                menu.addItem(previewMenuItem)
+            } else {
+                for capture in capturesToDisplay {
+                    let entry = capture.entry
+                    let title = capture.title(at: Date(), language: appLanguage)
+                    let snapshot = WindowManager.shared.snapshot(from: entry)
+
+                    let item = NSMenuItem(
+                        title: title,
+                        action: snapshot == nil ? nil : #selector(restoreAutoSaveEntry(_:)),
+                        keyEquivalent: ""
+                    )
+                    item.isEnabled = snapshot != nil
+                    setAutoSaveMenuTitle(title, on: item)
+                    item.representedObject = entry.id.uuidString
+                    if snapshot == nil {
+                        let unavailableReason = lz("Captured on a different display setup.")
+                        let savedSetupName = entry.readableScreenKey
+                            ?? ScreenFingerprint.from(key: entry.screenKey).readableName
+                        let reasonWithSetup = "\(unavailableReason) \(savedSetupName)"
+                        item.toolTip = reasonWithSetup
+                        item.setAccessibilityLabel("\(title), \(reasonWithSetup)")
+                    }
+
+                    let indicator = capture.changeIndicator
+
+                    let normalIcon: NSImage?
+                    let highlightedIcon: NSImage?
+                    switch indicator {
+                    case .sameWindowCount:
+                        normalIcon = menuColoredSymbolImage(
+                            "rectangle.and.arrow.up.right.and.arrow.down.left",
+                            color: indicator.nsColor
+                        )
+                        highlightedIcon = menuColoredSymbolImage(
+                            "rectangle.and.arrow.up.right.and.arrow.down.left",
+                            color: .black
+                        )
+                    case .addedWindows(let difference):
+                        normalIcon = menuAddedWindowsBadgeImage(difference, color: indicator.nsColor)
+                        highlightedIcon = menuAddedWindowsBadgeImage(difference, color: .black)
+                    case .history, .unchanged:
+                        normalIcon = menuColoredSymbolImage("clock.arrow.circlepath", color: indicator.nsColor)
+                        highlightedIcon = menuColoredSymbolImage("clock.arrow.circlepath", color: .black)
+                    case .displayConnected:
+                        normalIcon = menuColoredSymbolImage("display.2", color: indicator.nsColor)
+                        highlightedIcon = menuColoredSymbolImage("display.2", color: .black)
+                    case .displayDisconnected:
+                        normalIcon = menuSymbolImage("laptopcomputer")
+                        highlightedIcon = menuSymbolImage("laptopcomputer")
+                    }
+
+                    item.image = normalIcon
+                    if let normalIcon, let highlightedIcon {
+                        autoSaveMenuIconVariants[ObjectIdentifier(item)] = (
+                            normal: normalIcon,
+                            highlighted: highlightedIcon
+                        )
+                    }
+
+                    if let snapshot {
+                        // Hover flyout showing the visual preview and its title-row restore action.
+                        let previewMenu = NSMenu()
+                        previewMenu.minimumWidth = AutoSaveMenuLayout.previewWidth
+                        let previewMenuItem = NSMenuItem()
+                        previewMenuItem.view = makePreviewHostingView(
+                            entryID: entry.id,
+                            snapshot: snapshot,
+                            indicator: indicator,
+                            activityApps: capture.activityApps,
+                            triggeringRecordIDs: capture.triggeringRecordIDs
+                        )
+                        previewMenu.addItem(previewMenuItem)
+
+                        item.submenu = previewMenu
+                    }
+                    menu.addItem(item)
+                }
             }
         }
 
         menu.addItem(NSMenuItem.separator())
         addCheckForUpdatesMenuItem(to: menu)
-        menu.addItem(makeVersionFooterMenuItem())
-
-        menu.addItem(NSMenuItem.separator())
         let quitItem = NSMenuItem(title: lz("Quit"), action: #selector(quitApp), keyEquivalent: "q")
         quitItem.target = self
         quitItem.image = menuSymbolImage("power")
@@ -1275,31 +1404,47 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item.image = menuSymbolImage("arrow.down.circle")
         let hasAvailableUpdate = UpdateManager.shared.hasAvailableUpdate
         let displayTitle = hasAvailableUpdate ? "\(title)\(lz(" (Update Available)"))" : title
-        setRootMenuTitle(displayTitle, on: item)
-        item.setAccessibilityLabel(
-            checkForUpdatesAccessibilityLabel(title, hasAvailableUpdate: hasAvailableUpdate)
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+        let accessibilityLabel = checkForUpdatesAccessibilityLabel(title, hasAvailableUpdate: hasAvailableUpdate)
+        setCheckForUpdatesMenuTitle(
+            displayTitle,
+            version: version,
+            accessibilityLabel: "\(accessibilityLabel), \(lz("Version")) \(version)",
+            on: item
         )
         menu.addItem(item)
     }
 
-    private func makeVersionFooterMenuItem() -> NSMenuItem {
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
-        let versionText = "RememberMyWindows v\(version)"
-        let item = NSMenuItem()
-        item.isEnabled = false
-
-        let footerView = NSView(frame: NSRect(x: 0, y: 0, width: AutoSaveMenuLayout.rootWidth, height: 20))
-        footerView.autoresizingMask = [.width]
-
-        let label = NSTextField(labelWithString: versionText)
-        label.frame = NSRect(x: 16, y: 2, width: AutoSaveMenuLayout.rootWidth - 32, height: 16)
-        label.autoresizingMask = [.width]
-        label.font = NSFont.systemFont(ofSize: NSFont.smallSystemFontSize, weight: .semibold)
-        label.textColor = .secondaryLabelColor
-        footerView.addSubview(label)
-
-        item.view = footerView
-        return item
+    private func setCheckForUpdatesMenuTitle(
+        _ title: String,
+        version: String,
+        accessibilityLabel: String,
+        on item: NSMenuItem
+    ) {
+        let menuFont = NSFont.menuFont(ofSize: 0)
+        let versionFont = NSFont.systemFont(ofSize: NSFont.smallSystemFontSize, weight: .bold)
+        let versionTitle = "v\(version)"
+        let availableWidth = max(
+            0,
+            AutoSaveMenuLayout.rootWidth - AutoSaveMenuLayout.leadingColumnWidth - AutoSaveMenuLayout.trailingInset
+        )
+        let gapWidth = ceil((" " as NSString).size(withAttributes: [.font: menuFont]).width)
+        let versionWidth = ceil((versionTitle as NSString).size(withAttributes: [.font: versionFont]).width)
+        let titleWidth = max(0, availableWidth - gapWidth - versionWidth)
+        let visibleTitle = truncatedMenuTitle(title, maxWidth: titleWidth)
+        let fullTitle = "\(visibleTitle) \(versionTitle)"
+        let attributedTitle = NSMutableAttributedString(
+            string: fullTitle,
+            attributes: [.font: menuFont]
+        )
+        let versionRange = NSRange(
+            location: (visibleTitle as NSString).length + 1,
+            length: (versionTitle as NSString).length
+        )
+        attributedTitle.addAttribute(.font, value: versionFont, range: versionRange)
+        attributedTitle.addAttribute(.foregroundColor, value: NSColor.secondaryLabelColor, range: versionRange)
+        item.attributedTitle = attributedTitle
+        item.setAccessibilityLabel(accessibilityLabel)
     }
 
     @objc private func restoreAutoSaveEntry(_ sender: NSMenuItem) {

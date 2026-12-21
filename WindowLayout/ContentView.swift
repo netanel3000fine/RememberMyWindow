@@ -8,7 +8,7 @@ struct ContentView: View {
     @AppStorage("appLanguage") private var appLanguage: AppLanguage = .auto
     @AppStorage("hasCompletedOnboarding") private var hasCompletedOnboarding: Bool = false
     @AppStorage("hasSeenV15_5Notes") private var hasSeenV15_5Notes: Bool = false
-    @AppStorage("minimalVisualAnimations") private var minimalVisualAnimations: Bool = true
+    @AppStorage("liquidGlassEnabled") private var visualEffectsEnabled: Bool = true
     @AppStorage("appListViewMode") private var appListViewMode: AppListViewMode = .list
     @ObservedObject private var desktopToggleManager = DesktopToggleManager.shared
     @State private var hidePermissionBanner = false
@@ -138,6 +138,7 @@ struct ContentView: View {
                 }
             }
             .environmentObject(manager)
+            .environment(\.liquidGlassEnabled, visualEffectsEnabled)
             .fullVisualAnimations()
         }
         // 2. Standalone What's New window for existing users who upgraded to v15.5
@@ -154,6 +155,7 @@ struct ContentView: View {
                 }
             }
             .environmentObject(manager)
+            .environment(\.liquidGlassEnabled, visualEffectsEnabled)
             .fullVisualAnimations()
         }
         // Defer the shortcut migration notice until the first-run or v15.5 release
@@ -170,7 +172,8 @@ struct ContentView: View {
                 withAnimation { desktopToggleManager.acknowledgeShortcutChange() }
             }
             .minimalVisualAnimations()
-            .environment(\.minimalVisualAnimationsEnabled, minimalVisualAnimations)
+            .environment(\.minimalVisualAnimationsEnabled, !visualEffectsEnabled)
+            .environment(\.liquidGlassEnabled, visualEffectsEnabled)
         }
         .frame(minWidth: 1000, idealWidth: 1150, minHeight: 600, idealHeight: 750)
         .onOpenURL { url in
@@ -185,7 +188,8 @@ struct ContentView: View {
         }
         .background(WindowTransparencyAccessor())
         .minimalVisualAnimations()
-        .environment(\.minimalVisualAnimationsEnabled, minimalVisualAnimations)
+        .environment(\.minimalVisualAnimationsEnabled, !visualEffectsEnabled)
+        .environment(\.liquidGlassEnabled, visualEffectsEnabled)
         .appThemeColorScheme(themeColor)
     }
 

@@ -139,11 +139,20 @@ private struct MinimalVisualAnimationsKey: EnvironmentKey {
     static let defaultValue = true
 }
 
+private struct LiquidGlassEnabledKey: EnvironmentKey {
+    static let defaultValue = true
+}
+
 private struct OriginalAnimationTransactionKey: TransactionKey {
     static let defaultValue: Animation? = nil
 }
 
 extension EnvironmentValues {
+    var liquidGlassEnabled: Bool {
+        get { self[LiquidGlassEnabledKey.self] }
+        set { self[LiquidGlassEnabledKey.self] = newValue }
+    }
+
     var minimalVisualAnimationsEnabled: Bool {
         get { self[MinimalVisualAnimationsKey.self] }
         set { self[MinimalVisualAnimationsKey.self] = newValue }
@@ -467,31 +476,155 @@ struct GalaxyCosmicBackgroundView: View {
     }
 }
 
-// MARK: - Liquid Glass Helper (Matching Frosted Glass Aesthetic with Unified Card Borders)
+// MARK: - Liquid Glass Helper (iOS 26 Specular Rim & Layered Glass Hierarchy)
+
+/// Draws an iOS 26-inspired diagonal specular catchlight rim (bright top-left,
+/// soft fade along the sides, subtle bottom-right counter-reflection) with no
+/// harsh uniform opaque border.
+struct LiquidGlassSpecularRim: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    var cornerRadius: CGFloat = 12
+    var isCapsule: Bool = false
+    var isSelected: Bool = false
+    var prominent: Bool = false
+    var isHovered: Bool = false
+    var isNested: Bool = false
+    var isGalaxy: Bool = false
+    var tint: Color? = nil
+
+    private var rimLineWidth: CGFloat {
+        (isSelected || prominent) ? 0.85 : 0.75
+    }
+
+    private var gradientStops: [Gradient.Stop] {
+        if colorScheme == .dark {
+            let galaxyBoost: Double = isGalaxy ? 0.04 : 0.0
+            let topAlpha: Double = (isSelected || prominent ? 0.34 : (isHovered ? 0.26 : (isNested ? 0.18 : 0.24))) + galaxyBoost
+            let mid1Alpha: Double = (isSelected || prominent) ? 0.085 : 0.05
+            let mid2Alpha: Double = 0.015
+            let bottomAlpha: Double = (isSelected || prominent ? 0.17 : (isHovered ? 0.13 : (isNested ? 0.08 : 0.12))) + galaxyBoost * 0.5
+            let shadowStopColor = (isSelected && tint != nil)
+                ? tint!.opacity(0.10)
+                : Color.white.opacity(mid2Alpha)
+
+            return [
+                .init(color: Color.white.opacity(topAlpha), location: 0.0),
+                .init(color: Color.white.opacity(mid1Alpha), location: 0.26),
+                .init(color: shadowStopColor, location: 0.68),
+                .init(color: Color.white.opacity(bottomAlpha), location: 1.0)
+            ]
+        } else {
+            let topAlpha: Double = isSelected || prominent ? 0.92 : (isNested ? 0.72 : 0.88)
+            let edgeAlpha: Double = isSelected || prominent ? 0.075 : (isNested ? 0.04 : 0.05)
+            let bottomAlpha: Double = isSelected || prominent ? 0.80 : (isNested ? 0.60 : 0.72)
+            let lowerEdgeColor = (isSelected && tint != nil)
+                ? tint!.opacity(0.16)
+                : Color.black.opacity(edgeAlpha * 1.15)
+
+            return [
+                .init(color: Color.white.opacity(topAlpha), location: 0.0),
+                .init(color: Color.black.opacity(edgeAlpha), location: 0.28),
+                .init(color: lowerEdgeColor, location: 0.72),
+                .init(color: Color.white.opacity(bottomAlpha), location: 1.0)
+            ]
+        }
+    }
+
+    var body: some View {
+        let rimGradient = LinearGradient(
+            stops: gradientStops,
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+        if isCapsule {
+            Capsule()
+                .strokeBorder(rimGradient, lineWidth: rimLineWidth)
+                .allowsHitTesting(false)
+        } else {
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .strokeBorder(rimGradient, lineWidth: rimLineWidth)
+                .allowsHitTesting(false)
+        }
+    }
+}
+
+/// Soft top-leading inner lens sheen matching iOS 26 Liquid Glass pills/cards.
+struct LiquidGlassLensSheen: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    var cornerRadius: CGFloat
+    var isNested: Bool = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        if colorScheme == .dark {
+            shape.fill(
+                LinearGradient(
+                    colors: [
+                        Color.white.opacity(isNested ? 0.028 : 0.052),
+                        Color.white.opacity(0.012),
+                        Color.clear
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+            )
+            .allowsHitTesting(false)
+        } else {
+            shape.fill(
+                LinearGradient(
+                    colors: [
+                        Color.white.opacity(isNested ? 0.24 : 0.34),
+                        Color.white.opacity(0.06),
+                        Color.white.opacity(0.12)
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+            )
+            .allowsHitTesting(false)
+        }
+    }
+}
 
 struct LiquidGlassModifier: ViewModifier {
     @AppStorage("themeColor") private var themeColor: ThemeColor = .default
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.liquidGlassEnabled) private var liquidGlassEnabled
     
     var cornerRadius: CGFloat = 12
     var isSelected: Bool = false
     var prominent: Bool = false
     var tint: Color? = nil
     var isHovered: Bool = false
+    var isInteractive: Bool = false
     var style: GlassStyle = .row
+    var keepsNativeRowSurfaceMounted: Bool = false
 
     @ViewBuilder
     func body(content: Content) -> some View {
         let isGalaxy = themeColor == .galaxy
         let isDefault = themeColor == .default
+        let isCardStyle = style == .card || style == .nestedCard || style == .clearCard
         let cardBorderColor = isGalaxy
             ? (isHovered ? Color.white.opacity(0.38) : Color.white.opacity(0.22))
             : (colorScheme == .dark ? Color.white.opacity(0.18) : Color.black.opacity(0.10))
         let cardShadowColor = isGalaxy
             ? Color.black.opacity(0.45)
-            : Color.black.opacity(colorScheme == .dark ? 0.30 : 0.06)
+            : Color.black.opacity(colorScheme == .dark ? 0.28 : 0.07)
+        let keepsRowSurfaceMounted = style == .row && keepsNativeRowSurfaceMounted
+        let showsNativeGlass = isCardStyle || isSelected || prominent || isHovered || keepsRowSurfaceMounted
 
-        if style == .card {
+        if #available(macOS 26.0, *), liquidGlassEnabled, showsNativeGlass {
+            nativeGlassSurface(
+                content,
+                isGalaxy: isGalaxy,
+                isDefault: isDefault,
+                cardShadowColor: cardShadowColor,
+                keepsNativeRowSurfaceMounted: keepsRowSurfaceMounted
+            )
+        } else if isCardStyle {
             let cardShape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
             let clippedContent = content.clipShape(cardShape)
 
@@ -676,17 +809,331 @@ struct LiquidGlassModifier: ViewModifier {
                 }
         }
     }
+
+    @available(macOS 26.0, *)
+    @ViewBuilder
+    private func nativeGlassSurface(
+        _ content: Content,
+        isGalaxy: Bool,
+        isDefault: Bool,
+        cardShadowColor: Color,
+        keepsNativeRowSurfaceMounted: Bool
+    ) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let accent = tint ?? themeColor.color ?? .accentColor
+        let nativeGlassIsHovered = keepsNativeRowSurfaceMounted ? false : isHovered
+        let baseGlass = nativeGlass(
+            isGalaxy: isGalaxy,
+            isDefault: isDefault,
+            accent: accent,
+            hoverState: nativeGlassIsHovered
+        )
+        let glass: Glass = keepsNativeRowSurfaceMounted
+            ? baseGlass
+            : ((style == .row || isInteractive) ? baseGlass.interactive() : baseGlass)
+
+        switch style {
+        case .card, .clearCard:
+            content
+                .background {
+                    LiquidGlassLensSheen(cornerRadius: cornerRadius, isNested: false)
+                }
+                .glassEffect(glass, in: shape)
+                .clipShape(shape)
+                .overlay {
+                    LiquidGlassSpecularRim(
+                        cornerRadius: cornerRadius,
+                        isSelected: isSelected,
+                        prominent: prominent,
+                        isHovered: isHovered,
+                        isNested: false,
+                        isGalaxy: isGalaxy,
+                        tint: isDefault ? tint : accent
+                    )
+                }
+                .shadow(
+                    color: cardShadowColor,
+                    radius: isGalaxy ? 12 : 10,
+                    x: 0,
+                    y: 4
+                )
+
+        case .nestedCard:
+            content
+                .background {
+                    LiquidGlassLensSheen(cornerRadius: cornerRadius, isNested: true)
+                }
+                .glassEffect(glass, in: shape)
+                .clipShape(shape)
+                .overlay {
+                    LiquidGlassSpecularRim(
+                        cornerRadius: cornerRadius,
+                        isSelected: isSelected,
+                        prominent: prominent,
+                        isHovered: isHovered,
+                        isNested: true,
+                        isGalaxy: isGalaxy,
+                        tint: isDefault ? tint : accent
+                    )
+                }
+
+        case .row:
+            if keepsNativeRowSurfaceMounted {
+                MountedRowGlassSurface(
+                    content: content,
+                    cornerRadius: cornerRadius,
+                    shape: shape,
+                    glass: glass,
+                    isSelected: isSelected,
+                    prominent: prominent,
+                    isHovered: isHovered,
+                    isGalaxy: isGalaxy,
+                    isDefault: isDefault,
+                    tint: tint,
+                    accent: accent
+                )
+            } else {
+                content
+                    .background {
+                        if isSelected || prominent {
+                            LiquidGlassLensSheen(cornerRadius: cornerRadius, isNested: true)
+                        }
+                    }
+                    .glassEffect(glass, in: shape)
+                    .clipShape(shape)
+                    .overlay {
+                        LiquidGlassSpecularRim(
+                            cornerRadius: cornerRadius,
+                            isSelected: isSelected,
+                            prominent: prominent,
+                            isHovered: isHovered,
+                            isNested: true,
+                            isGalaxy: isGalaxy,
+                            tint: isDefault ? tint : accent
+                        )
+                    }
+            }
+        }
+    }
+
+    @available(macOS 26.0, *)
+    private func nativeGlass(
+        isGalaxy: Bool,
+        isDefault: Bool,
+        accent: Color,
+        hoverState isHovered: Bool
+    ) -> Glass {
+        switch style {
+        case .card:
+            if isGalaxy {
+                let galaxyTint = isHovered
+                    ? Color(red: 0.18, green: 0.38, blue: 0.85).opacity(0.18)
+                    : Color(red: 0.04, green: 0.07, blue: 0.16).opacity(0.28)
+                return .regular.tint(galaxyTint)
+            }
+            if isDefault {
+                if isHovered {
+                    return .regular.tint(Color.white.opacity(colorScheme == .dark ? 0.04 : 0.24))
+                }
+                return colorScheme == .light
+                    ? .regular.tint(Color.white.opacity(0.16))
+                    : .regular
+            }
+            if isSelected {
+                return .regular.tint(accent.opacity(0.14))
+            }
+            if isHovered {
+                return .regular.tint(accent.opacity(0.08))
+            }
+            return colorScheme == .light
+                ? .regular.tint(Color.white.opacity(0.14))
+                : .regular
+
+        case .clearCard:
+            if isGalaxy {
+                let galaxyTint = isHovered
+                    ? Color(red: 0.14, green: 0.30, blue: 0.68).opacity(0.32)
+                    : Color(red: 0.04, green: 0.07, blue: 0.16).opacity(0.42)
+                return .clear.tint(galaxyTint)
+            }
+            if isSelected, (!isDefault || tint != nil) {
+                return .clear.tint(accent.opacity(colorScheme == .dark ? (isHovered ? 0.24 : 0.18) : (isHovered ? 0.18 : 0.12)))
+            }
+            if colorScheme == .dark {
+                return .clear.tint(Color.black.opacity(isHovered ? 0.20 : 0.28))
+            }
+            return .clear.tint(Color.white.opacity(isHovered ? 0.56 : 0.44))
+
+        case .nestedCard:
+            if isGalaxy {
+                return .clear.tint(Color(red: 0.06, green: 0.12, blue: 0.28).opacity(isHovered ? 0.34 : 0.22))
+            }
+            let baseTint = colorScheme == .dark
+                ? Color.white.opacity(isHovered ? 0.045 : 0.02)
+                : Color.white.opacity(isHovered ? 0.34 : 0.22)
+            return .clear.tint(baseTint)
+
+        case .row:
+            if isGalaxy {
+                if prominent {
+                    return .clear.tint(Color(red: 0.10, green: 0.22, blue: 0.52).opacity(isHovered ? 0.42 : 0.26))
+                }
+                if isSelected {
+                    return .clear.tint(Color(red: 0.16, green: 0.36, blue: 0.80).opacity(0.36))
+                }
+                if isHovered {
+                    return .clear.tint(Color.white.opacity(0.08))
+                }
+            } else if isDefault {
+                if prominent {
+                    return .clear.tint(Color.primary.opacity(isHovered ? 0.11 : 0.06))
+                }
+                if isSelected {
+                    let rowTint = tint ?? Color.primary
+                    return .clear.tint(rowTint.opacity(colorScheme == .dark ? 0.22 : 0.15))
+                }
+                if isHovered {
+                    return .clear.tint(Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.05))
+                }
+            } else {
+                if isSelected {
+                    return .clear.tint(accent.opacity(colorScheme == .dark ? 0.22 : 0.16))
+                }
+                if isHovered {
+                    return .clear.tint(Color.primary.opacity(0.06))
+                }
+            }
+            return .clear
+        }
+    }
+}
+
+@available(macOS 26.0, *)
+private struct MountedRowGlassSurface<Content: View>: View {
+    private static var hoverReflectionOpacity: Double { 0.34 }
+    private static var hoverFadeDuration: Double { 0.12 }
+
+    let content: Content
+    let cornerRadius: CGFloat
+    let shape: RoundedRectangle
+    let glass: Glass
+    let isSelected: Bool
+    let prominent: Bool
+    let isHovered: Bool
+    let isGalaxy: Bool
+    let isDefault: Bool
+    let tint: Color?
+    let accent: Color
+
+    @State private var hoverProgress: Double = 0
+    @State private var isReflectionVisible = false
+
+    var body: some View {
+        let isPersistent = isSelected || prominent
+        let surfaceOpacity = isPersistent ? 1.0 : hoverProgress
+        let rowSpecularRim = LiquidGlassSpecularRim(
+            cornerRadius: cornerRadius,
+            isSelected: isSelected,
+            prominent: prominent,
+            isHovered: isHovered,
+            isNested: true,
+            isGalaxy: isGalaxy,
+            tint: isDefault ? tint : accent
+        )
+
+        content
+            .background {
+                ZStack {
+                    shape
+                        .fill(.clear)
+                        .glassEffect(glass, in: shape)
+                        .opacity(surfaceOpacity)
+
+                    if isPersistent {
+                        LiquidGlassLensSheen(cornerRadius: cornerRadius, isNested: true)
+                    }
+                }
+                .allowsHitTesting(false)
+            }
+            .background {
+                if isReflectionVisible {
+                    content
+                        .compositingGroup()
+                        .opacity(Self.hoverReflectionOpacity)
+                        .clipShape(shape)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                        .transition(.opacity)
+                }
+            }
+            .overlay {
+                rowSpecularRim
+                    .opacity(surfaceOpacity)
+            }
+            .onAppear {
+                if isHovered {
+                    setHoverState(true, animated: false)
+                }
+            }
+            .onChange(of: isHovered) { _, hovering in
+                setHoverState(hovering, animated: true)
+            }
+            .onDisappear {
+                setHoverState(false, animated: false)
+            }
+    }
+
+    private func setHoverState(_ hovering: Bool, animated: Bool) {
+        if animated {
+            var transaction = Transaction(animation: .easeOut(duration: Self.hoverFadeDuration))
+            transaction.disablesAnimations = false
+            withTransaction(transaction) {
+                hoverProgress = hovering ? 1 : 0
+                isReflectionVisible = hovering
+            }
+        } else {
+            var transaction = Transaction()
+            transaction.animation = nil
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                hoverProgress = hovering ? 1 : 0
+                isReflectionVisible = hovering
+            }
+        }
+    }
 }
 
 extension View {
-    func liquidGlass(cornerRadius: CGFloat = 12, isSelected: Bool = false, prominent: Bool = false, tint: Color? = nil, isHovered: Bool = false, style: GlassStyle = .row) -> some View {
-        modifier(LiquidGlassModifier(cornerRadius: cornerRadius, isSelected: isSelected, prominent: prominent, tint: tint, isHovered: isHovered, style: style))
+    func liquidGlass(
+        cornerRadius: CGFloat = 12,
+        isSelected: Bool = false,
+        prominent: Bool = false,
+        tint: Color? = nil,
+        isHovered: Bool = false,
+        isInteractive: Bool = false,
+        style: GlassStyle = .row,
+        keepsNativeRowSurfaceMounted: Bool = false
+    ) -> some View {
+        modifier(
+            LiquidGlassModifier(
+                cornerRadius: cornerRadius,
+                isSelected: isSelected,
+                prominent: prominent,
+                tint: tint,
+                isHovered: isHovered,
+                isInteractive: isInteractive,
+                style: style,
+                keepsNativeRowSurfaceMounted: keepsNativeRowSurfaceMounted
+            )
+        )
     }
 }
 
 enum GlassStyle {
     case row
     case card
+    case clearCard
+    case nestedCard
 }
 
 /// Shared glass feedback for app-authored, color-filled action buttons.

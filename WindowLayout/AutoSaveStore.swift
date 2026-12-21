@@ -137,15 +137,15 @@ final class AutoSaveStore: ObservableObject {
     /// configuration, so there was no recent alternative to step back to. This
     /// gives every configuration its own history rather than making them
     /// compete for the same five slots.
-    static let ringCapacity = 5
+    static let ringCapacity = 6
 
     /// A backstop on the file size, not a policy.
     ///
-    /// Five per configuration is the rule. This only stops an unusual number of
+    /// Six per configuration is the rule. This only stops an unusual number of
     /// remembered setups growing the file without limit. Eight configurations is
     /// already generous — laptop alone, laptop with each monitor, each pair,
     /// docked, clamshell — and at roughly 15 KB a capture it bounds the file
-    /// near 600 KB.
+    /// near 720 KB.
     static let ringConfigurationAllowance = 8
     static let ringTotalCapacity = ringCapacity * ringConfigurationAllowance
 
@@ -252,9 +252,11 @@ final class AutoSaveStore: ObservableObject {
 
     /// The unwritten capture replaces the stored capture for its display while
     /// it is pending, so the UI and a manual restore always see the same state.
+    /// Internal `isDisplayConnection` markers are excluded so the main window,
+    /// menu bar, and reconnect restores always agree on the newest visible layout.
     var visibleDisplayEntries: [AutoSaveEntry] {
-        var result = displayEntries
-        if let pending {
+        var result = displayEntries.filter { !$0.isDisplayConnection }
+        if let pending, !pending.isDisplayConnection {
             result.removeAll { $0.screenKey == pending.screenKey }
             result.append(pending)
         }
@@ -277,6 +279,21 @@ final class AutoSaveStore: ObservableObject {
     /// five per configuration.
     func entries(forScreenKey screenKey: String) -> [AutoSaveEntry] {
         visibleEntries.filter { $0.screenKey == screenKey }
+    }
+
+    /// The menu's recent history across display setups, newest first.
+    ///
+    /// Merges the recent ring with the durable latest entry for each setup, so
+    /// history remains visible after restart even when the live display
+    /// fingerprint has changed or an older setup has rolled out of the ring.
+    /// Callers must disable rows whose screen key is not the live setup.
+    func menuHistory() -> [AutoSaveEntry] {
+        var seenIDs = Set<UUID>()
+        return (visibleEntries + visibleDisplayEntries)
+            .filter { entry in
+                !entry.isDisplayConnection && seenIDs.insert(entry.id).inserted
+            }
+            .sorted { $0.capturedAt > $1.capturedAt }
     }
 
     /// Preferred frontmost application bundle ID for a display setup when restored in Auto Layout mode.
@@ -411,12 +428,36 @@ final class AutoSaveStore: ObservableObject {
     /// dev debug panel, not the normal Activity Log.
     private var log: (String, Bool) -> Void
 
+    /// Decision from WindowManager when a window-movement capture row is about to be committed.
+    enum MovementCommitDecision {
+        /// Settled records were captured on desktop space and optionally sharpened against the cache.
+        case refreshed([WindowRecord])
+        /// Use original records as-is.
+        case useOriginal
+        /// User is on a non-desktop space; hold this movement capture in the queue until returning to desktop.
+        case waitInQueue
+        /// A restore engine or display transition is active (or screen mismatch); discard pending movement.
+        case discard
+    }
+
     /// Called by `commitPendingMovement` right before a window-move row is committed.
-    /// The closure receives the screen key of the pending entry and should return a fresh
-    /// `[WindowRecord]` snapshot of the current layout so the thumbnail reflects the final
-    /// settled position rather than the position captured at the moment of first detection.
-    /// Returns nil to use the originally-captured records as-is.
-    var onWillCommitMovement: ((_ screenKey: String) -> [WindowRecord]?)?
+    /// The closure receives the screen key of the pending entry and returns a decision
+    /// whether fresh settled desktop records are available, original records should be used,
+    /// the movement capture should wait in the queue for desktop space, or be discarded.
+    var onWillCommitMovement: ((_ screenKey: String) -> MovementCommitDecision)?
+
+    /// Returns true while any restore engine (full, single-app, launch, deferred, contested, or settling)
+    /// is actively modifying or settling windows.
+    var isRestoreActive: (() -> Bool)?
+
+    /// Returns true right after an app-launch auto-restore when same-window-count blue move rows
+    /// should be suppressed so only window additions (green) or genuine later user moves are recorded.
+    var shouldSuppressBlueMoveCapture: (() -> Bool)?
+
+    /// Called once when a new, non-internal capture first appears in menu
+    /// history. In-place updates and promotions of existing entries do not
+    /// call this.
+    var onMenuCaptureRowAdded: (@MainActor (AutoSaveEntry) -> Void)?
 
     init(directory: URL, log: @escaping (String, Bool) -> Void = { _, _ in }) {
         self.fileURL = directory.appendingPathComponent("auto-layout.json")
@@ -532,6 +573,12 @@ final class AutoSaveStore: ObservableObject {
             return
         }
 
+        let isDisplayEvent = isDisplayConnection || isDisplayDisconnection
+        if !isDisplayEvent && !force && (isRestoreActive?() == true) {
+            log("auto-save: ignoring capture while restore engine is active", true)
+            return
+        }
+
         // Updated even when the arrangement is about to be refused. A collapse
         // is a statement about the shape of the desk, not about whether the
         // windows still open are where the capture says they are.
@@ -539,8 +586,6 @@ final class AutoSaveStore: ObservableObject {
 
         // Existing captures for this screen configuration, newest first.
         let existingForScreen = entries.filter { $0.screenKey == screenKey }
-
-        let isDisplayEvent = isDisplayConnection || isDisplayDisconnection
 
         // 1. Check if the incoming layout is identical to the latest capture or pending capture.
         // Display connection and disconnection events bypass duplicate skips so they always
@@ -596,9 +641,11 @@ final class AutoSaveStore: ObservableObject {
                 entries.insert(updatedEntry, at: 0)
 
                 // Update displayEntries for this screen
-                displayEntries.removeAll { $0.screenKey == screenKey }
-                displayEntries.insert(updatedEntry, at: 0)
-                displayEntriesIsDirty = true
+                if !updatedEntry.isDisplayConnection {
+                    displayEntries.removeAll { $0.screenKey == screenKey }
+                    displayEntries.insert(updatedEntry, at: 0)
+                    displayEntriesIsDirty = true
+                }
 
                 // If pending was for this screen and was an established layout (>=10s old), preserve it;
                 // if it was an intermediate/transient layout (<10s old), discard it so it does not pollute history.
@@ -610,15 +657,7 @@ final class AutoSaveStore: ObservableObject {
                 }
 
                 // Trim per configuration to maintain ring capacity
-                var keptPerConfiguration: [String: Int] = [:]
-                entries = entries.filter { candidate in
-                    let kept = (keptPerConfiguration[candidate.screenKey] ?? 0) + 1
-                    keptPerConfiguration[candidate.screenKey] = kept
-                    return kept <= Self.ringCapacity
-                }
-                if entries.count > Self.ringTotalCapacity {
-                    entries.removeSubrange(Self.ringTotalCapacity...)
-                }
+                entries = Self.trimEntries(entries)
 
                 consecutiveCollapseRefusals = 0
                 log("auto-save: layout matches previous capture — rearranged layouts, promoted to latest", true)
@@ -657,6 +696,10 @@ final class AutoSaveStore: ObservableObject {
            !p.isDisplayConnection,
            !p.isDisplayDisconnection,
            p.windowCount == records.count {
+            if shouldSuppressBlueMoveCapture?() == true {
+                discardPendingMovement(reason: "suppressed post-restore blue movement update")
+                return
+            }
             log("auto-save: duplicate movement within 3s delay — updated thumbnail in place and reset timer (\(records.count) windows)", true)
             pending = AutoSaveEntry(id: p.id,
                                     capturedAt: now,
@@ -679,9 +722,12 @@ final class AutoSaveStore: ObservableObject {
             return
         }
 
-        // If a pending capture was waiting, commit it now before proceeding.
+        // If a pending capture was waiting, commit it now before proceeding — unless a display event
+        // arrived (or a restore is active), in which case an uncommitted movement row is discarded.
         if let p = pending {
-            if now.timeIntervalSince(p.capturedAt) >= 1.5 {
+            if isDisplayEvent && !p.isDisplayConnection && !p.isDisplayDisconnection {
+                discardPendingMovement(reason: "display event superseded uncommitted movement")
+            } else if now.timeIntervalSince(p.capturedAt) >= 1.5 {
                 commitPendingMovement(now: now)
             } else {
                 // Rapid capture arrival within 1.5s — coalesce and discard the transient intermediate state
@@ -698,13 +744,25 @@ final class AutoSaveStore: ObservableObject {
         let isSameWindowCountMove = existingForScreen.first.map { $0.windowCount == records.count } ?? false
 
         if isSameWindowCountMove && !force && !isDisplayEvent {
+            if shouldSuppressBlueMoveCapture?() == true {
+                log("auto-save: suppressed blue move capture right after app-launch restore (\(records.count) windows)", true)
+                return
+            }
+            if let older = existingForScreen.first?.records {
+                let moved = AutoLayoutCaptureAppIcon.movedApps(older: older, current: records)
+                if moved.count > 3 {
+                    log("auto-save: blue capture row contains \(moved.count) apps (> 3) — checking cache for real movement", true)
+                }
+            }
             log("auto-save: window move detected — holding 3s settling delay before committing blue capture (\(records.count) windows)", true)
-            pending = AutoSaveEntry(capturedAt: now,
-                                    screenKey: screenKey,
-                                    readableScreenKey: readableScreenKey,
-                                    records: records,
-                                    isDisplayConnection: false,
-                                    isDisplayDisconnection: false)
+            let newEntry = AutoSaveEntry(capturedAt: now,
+                                         screenKey: screenKey,
+                                         readableScreenKey: readableScreenKey,
+                                         records: records,
+                                         isDisplayConnection: false,
+                                         isDisplayDisconnection: false)
+            pending = newEntry
+            notifyMenuCaptureRowAdded(newEntry)
             movementSettleTask?.cancel()
             movementSettleTask = Task { @MainActor [weak self] in
                 do {
@@ -720,13 +778,37 @@ final class AutoSaveStore: ObservableObject {
         }
 
         log("auto-save: record: queuing new pending entry (\(records.count) windows) for \(screenKey)", true)
-        pending = AutoSaveEntry(capturedAt: now,
-                                screenKey: screenKey,
-                                readableScreenKey: readableScreenKey,
-                                records: records,
-                                isDisplayConnection: isDisplayConnection,
-                                isDisplayDisconnection: isDisplayDisconnection)
+        let newEntry = AutoSaveEntry(capturedAt: now,
+                                     screenKey: screenKey,
+                                     readableScreenKey: readableScreenKey,
+                                     records: records,
+                                     isDisplayConnection: isDisplayConnection,
+                                     isDisplayDisconnection: isDisplayDisconnection)
+        pending = newEntry
+        notifyMenuCaptureRowAdded(newEntry)
         scheduleWrite(now: now, force: force)
+    }
+
+    private func notifyMenuCaptureRowAdded(_ entry: AutoSaveEntry) {
+        guard !entry.isDisplayConnection else { return }
+        onMenuCaptureRowAdded?(entry)
+    }
+
+    /// Discards any uncommitted pending movement row so mid-restore or stale pre-restore geometry
+    /// never turns into a blue-icon capture in the menu bar.
+    func discardPendingMovement(reason: String) {
+        movementSettleTask?.cancel()
+        movementSettleTask = nil
+        guard let p = pending, !p.isDisplayConnection, !p.isDisplayDisconnection else { return }
+        pending = nil
+        log("auto-save: discarded pending movement capture (\(reason))", true)
+        objectWillChange.send()
+    }
+
+    /// Flushes any pending window movement capture that was waiting in the queue for the user to return to desktop space.
+    func flushQueuedMovementFromDesktopReturn() {
+        guard pending != nil else { return }
+        commitPendingMovement(now: Date())
     }
 
     /// Commits an in-flight window movement capture into `entries` after the 3-second settling delay has elapsed.
@@ -734,22 +816,43 @@ final class AutoSaveStore: ObservableObject {
         movementSettleTask?.cancel()
         movementSettleTask = nil
         guard let entry = pending else { return }
-        pending = nil
+
+        if !entry.isDisplayConnection && !entry.isDisplayDisconnection && (isRestoreActive?() == true) {
+            pending = nil
+            log("auto-save: discarded pending movement commit — restore engine active", true)
+            objectWillChange.send()
+            return
+        }
 
         // Re-capture the current window positions so the thumbnail reflects where windows
         // actually ended up, rather than where they were at the moment of first detection.
         // AX may still be reporting the old frame immediately after a drag; by the time the
         // 3-second settle fires the accessibility tree is guaranteed to have the new position.
-        let freshRecords = onWillCommitMovement?(entry.screenKey)
         var committedRecords = entry.records
-        if let freshRecords, !freshRecords.isEmpty {
-            if let rejection = collapseReason(newCount: freshRecords.count, screenKey: entry.screenKey) {
-                log("auto-save: commit-time refresh rejected — \(rejection); keeping original \(entry.windowCount)-window capture", true)
-            } else {
-                log("auto-save: refreshed window frames at commit time for accurate thumbnail (\(freshRecords.count) windows)", true)
-                committedRecords = freshRecords
+        if let decision = onWillCommitMovement?(entry.screenKey) {
+            switch decision {
+            case .refreshed(let freshRecords):
+                if !freshRecords.isEmpty {
+                    if let rejection = collapseReason(newCount: freshRecords.count, screenKey: entry.screenKey) {
+                        log("auto-save: commit-time refresh rejected — \(rejection); keeping original \(entry.windowCount)-window capture", true)
+                    } else {
+                        log("auto-save: refreshed window frames at commit time for accurate thumbnail (\(freshRecords.count) windows)", true)
+                        committedRecords = freshRecords
+                    }
+                }
+            case .useOriginal:
+                break
+            case .waitInQueue:
+                log("auto-save: movement commit postponed — waiting in queue for desktop space", true)
+                return
+            case .discard:
+                pending = nil
+                log("auto-save: discarded pending movement commit by guard", true)
+                objectWillChange.send()
+                return
             }
         }
+        pending = nil
 
         let committedEntry = AutoSaveEntry(
             id: entry.id,
@@ -767,18 +870,12 @@ final class AutoSaveStore: ObservableObject {
 
         if !isDuplicateOfLatest {
             entries.insert(committedEntry, at: 0)
-            var keptPerConfiguration: [String: Int] = [:]
-            entries = entries.filter { candidate in
-                let kept = (keptPerConfiguration[candidate.screenKey] ?? 0) + 1
-                keptPerConfiguration[candidate.screenKey] = kept
-                return kept <= Self.ringCapacity
+            entries = Self.trimEntries(entries)
+            if !committedEntry.isDisplayConnection {
+                displayEntries.removeAll { $0.screenKey == committedEntry.screenKey }
+                displayEntries.insert(committedEntry, at: 0)
+                displayEntriesIsDirty = true
             }
-            if entries.count > Self.ringTotalCapacity {
-                entries.removeSubrange(Self.ringTotalCapacity...)
-            }
-            displayEntries.removeAll { $0.screenKey == committedEntry.screenKey }
-            displayEntries.insert(committedEntry, at: 0)
-            displayEntriesIsDirty = true
             log("auto-save: 3s move settling delay elapsed — committed capture to history (\(committedEntry.windowCount) windows)", true)
             scheduleWrite(now: now, force: true)
             objectWillChange.send()
@@ -866,36 +963,30 @@ final class AutoSaveStore: ObservableObject {
         }
         if let entry = pending {
             pending = nil
-            // If this entry was an in-place update of an existing entry, update it in-place in entries
-            if let existingIndex = entries.firstIndex(where: { $0.id == entry.id }) {
-                entries[existingIndex] = entry
+            let isDisplayEvent = entry.isDisplayConnection || entry.isDisplayDisconnection
+            if !isDisplayEvent && (isRestoreActive?() == true) {
+                log("auto-save: flush skipped promoting pending movement capture while restore engine is active", true)
             } else {
-                let isDisplayEvent = entry.isDisplayConnection || entry.isDisplayDisconnection
-                let isDuplicateOfLatest = !isDisplayEvent
-                    && (entries.first(where: { $0.screenKey == entry.screenKey }).map {
-                        Self.recordsMatchGeometry(entry.records, $0.records)
-                    } ?? false)
+                // If this entry was an in-place update of an existing entry, update it in-place in entries
+                if let existingIndex = entries.firstIndex(where: { $0.id == entry.id }) {
+                    entries[existingIndex] = entry
+                } else {
+                    let isDuplicateOfLatest = !isDisplayEvent
+                        && (entries.first(where: { $0.screenKey == entry.screenKey }).map {
+                            Self.recordsMatchGeometry(entry.records, $0.records)
+                        } ?? false)
 
-                if !isDuplicateOfLatest {
-                    entries.insert(entry, at: 0)
-                    // Trim per configuration. `entries` is newest-first, so counting
-                    // forward per `screenKey` and dropping a configuration's sixth and
-                    // later captures keeps the five newest of each, and leaves every
-                    // other configuration's history alone.
-                    var keptPerConfiguration: [String: Int] = [:]
-                    entries = entries.filter { candidate in
-                        let kept = (keptPerConfiguration[candidate.screenKey] ?? 0) + 1
-                        keptPerConfiguration[candidate.screenKey] = kept
-                        return kept <= Self.ringCapacity
-                    }
-                    if entries.count > Self.ringTotalCapacity {
-                        entries.removeSubrange(Self.ringTotalCapacity...)
+                    if !isDuplicateOfLatest {
+                        entries.insert(entry, at: 0)
+                        entries = Self.trimEntries(entries)
                     }
                 }
+                if !entry.isDisplayConnection {
+                    displayEntries.removeAll { $0.screenKey == entry.screenKey }
+                    displayEntries.insert(entry, at: 0)
+                    displayEntriesIsDirty = true
+                }
             }
-            displayEntries.removeAll { $0.screenKey == entry.screenKey }
-            displayEntries.insert(entry, at: 0)
-            displayEntriesIsDirty = true
         }
         lastKnownIsDirty = false
         displayEntriesIsDirty = false
@@ -937,9 +1028,10 @@ final class AutoSaveStore: ObservableObject {
         var deduplicated: [AutoSaveEntry] = []
         for entry in entries {
             if let last = deduplicated.last(where: { $0.screenKey == entry.screenKey }) {
-                // A disconnection is a meaningful history event even when its
-                // settled windows happen to match an older capture exactly.
-                if !entry.isDisplayDisconnection && !last.isDisplayDisconnection {
+                // Disconnection events carry user-facing context, and internal
+                // connection markers must never swallow a matching visible capture below them.
+                if !entry.isDisplayDisconnection && !last.isDisplayDisconnection
+                    && !entry.isDisplayConnection && !last.isDisplayConnection {
                     if Self.recordsMatchGeometry(entry.records, last.records) {
                         continue
                     }
@@ -951,7 +1043,7 @@ final class AutoSaveStore: ObservableObject {
             }
             deduplicated.append(entry)
         }
-        entries = deduplicated
+        entries = Self.trimEntries(deduplicated)
 
         do {
             let data = try JSONEncoder().encode(AutoSaveFile(entries: entries,
@@ -966,11 +1058,43 @@ final class AutoSaveStore: ObservableObject {
         }
     }
 
-    /// Picks the newest capture for each screen fingerprint while retaining the
-    /// full entry, including its window frames.
+    /// Keeps up to `ringCapacity` visible captures per screen configuration
+    /// (newest first), plus at most one leading `isDisplayConnection` baseline
+    /// when no newer visible capture exists for that setup. Internal connection
+    /// markers never count against `ringCapacity` or evict visible history.
+    private static func trimEntries(_ entries: [AutoSaveEntry]) -> [AutoSaveEntry] {
+        var keptVisiblePerConfig: [String: Int] = [:]
+        var hasVisibleOrBaselineForConfig: Set<String> = []
+        var totalVisible = 0
+        var trimmed: [AutoSaveEntry] = []
+
+        for candidate in entries {
+            if candidate.isDisplayConnection {
+                if !hasVisibleOrBaselineForConfig.contains(candidate.screenKey),
+                   totalVisible < ringTotalCapacity {
+                    trimmed.append(candidate)
+                    hasVisibleOrBaselineForConfig.insert(candidate.screenKey)
+                }
+                continue
+            }
+
+            let keptForConfig = keptVisiblePerConfig[candidate.screenKey] ?? 0
+            guard keptForConfig < ringCapacity, totalVisible < ringTotalCapacity else {
+                continue
+            }
+            trimmed.append(candidate)
+            keptVisiblePerConfig[candidate.screenKey] = keptForConfig + 1
+            hasVisibleOrBaselineForConfig.insert(candidate.screenKey)
+            totalVisible += 1
+        }
+        return trimmed
+    }
+
+    /// Picks the newest visible capture for each screen fingerprint while
+    /// retaining the full entry, including its window frames.
     private static func latestEntryPerDisplay(_ entries: [AutoSaveEntry]) -> [AutoSaveEntry] {
         var latest: [String: AutoSaveEntry] = [:]
-        for entry in entries {
+        for entry in entries where !entry.isDisplayConnection {
             guard let existing = latest[entry.screenKey] else {
                 latest[entry.screenKey] = entry
                 continue
@@ -1039,9 +1163,10 @@ final class AutoSaveStore: ObservableObject {
             for entry in sanitizedRawEntries {
                 let isDuplicateOrTransient = deduplicatedEntries.contains { existing in
                     guard existing.screenKey == entry.screenKey else { return false }
-                    // Preserve unplug events as separate rows even if the layout
-                    // itself matches a nearby capture.
-                    guard !entry.isDisplayDisconnection && !existing.isDisplayDisconnection else { return false }
+                    // Preserve unplug events as separate rows and never let an internal
+                    // connection marker swallow a visible capture.
+                    guard !entry.isDisplayDisconnection && !existing.isDisplayDisconnection
+                        && !entry.isDisplayConnection && !existing.isDisplayConnection else { return false }
                     if Self.recordsMatchGeometry(entry.records, existing.records) {
                         return true
                     }
@@ -1113,17 +1238,9 @@ final class AutoSaveStore: ObservableObject {
             }
             if backfilledDisplayDisconnections {
                 entries.sort { $0.capturedAt > $1.capturedAt }
-                var keptPerConfiguration: [String: Int] = [:]
-                entries = entries.filter { candidate in
-                    let kept = (keptPerConfiguration[candidate.screenKey] ?? 0) + 1
-                    keptPerConfiguration[candidate.screenKey] = kept
-                    return kept <= Self.ringCapacity
-                }
-                if entries.count > Self.ringTotalCapacity {
-                    entries.removeSubrange(Self.ringTotalCapacity...)
-                }
                 log("auto-save: restored missing display disconnection row(s) from display history", false)
             }
+            entries = Self.trimEntries(entries)
 
             // Older files have no app templates. Recover one from the first
             // captured window for each app/display pair so an upgrade keeps
@@ -1151,7 +1268,8 @@ final class AutoSaveStore: ObservableObject {
             // floor. The file's own modification date is that memory.
             lastWrite = (try? fileURL.resourceValues(forKeys: [.contentModificationDateKey]))?
                 .contentModificationDate
-            if migratedDefaults > 0 || backfilledDisplayDisconnections || deduplicatedEntries.count != file.entries.count {
+            let entriesChangedOnLoad = entries.map(\.id) != file.entries.map(\.id)
+            if migratedDefaults > 0 || backfilledDisplayDisconnections || entriesChangedOnLoad || displayEntriesIsDirty {
                 if migratedDefaults > 0 {
                     log("auto-save: migrated \(migratedDefaults) app default(s) from earlier captures", false)
                 }

@@ -2,6 +2,53 @@
 import SwiftUI
 import AppKit
 
+private struct CenteredDisplayNotchShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        let radius = min(rect.height * 0.35, rect.width * 0.18)
+        var path = Path()
+
+        path.move(to: CGPoint(x: rect.minX, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - radius))
+        path.addQuadCurve(
+            to: CGPoint(x: rect.maxX - radius, y: rect.maxY),
+            control: CGPoint(x: rect.maxX, y: rect.maxY)
+        )
+        path.addLine(to: CGPoint(x: rect.minX + radius, y: rect.maxY))
+        path.addQuadCurve(
+            to: CGPoint(x: rect.minX, y: rect.maxY - radius),
+            control: CGPoint(x: rect.minX, y: rect.maxY)
+        )
+        path.closeSubpath()
+
+        return path
+    }
+}
+
+private struct DisplayNotchOverlay: View {
+    var body: some View {
+        GeometryReader { geometry in
+            let width = min(max(1, geometry.size.width * 0.10), min(5, max(0, geometry.size.width - 2)))
+            let height = min(max(0.6, geometry.size.height * 0.06), min(1.8, max(0, geometry.size.height - 1)))
+
+            ZStack(alignment: .top) {
+                if width > 0, height > 0 {
+                    CenteredDisplayNotchShape()
+                        .fill(Color.black.opacity(0.84))
+                        .overlay {
+                            CenteredDisplayNotchShape()
+                                .stroke(Color.white.opacity(0.3), lineWidth: min(height * 0.12, 0.25))
+                        }
+                        .frame(width: width, height: height)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
 // MARK: - Window Preview Icon (for list rows)
 
 struct WindowPreviewIcon: View {
@@ -17,10 +64,6 @@ struct WindowPreviewIcon: View {
             // ── Screen bezel ──────────────────────────────────
             RoundedRectangle(cornerRadius: cornerR, style: .continuous)
                 .fill(Color.primary.opacity(0.12))
-                .overlay {
-                    RoundedRectangle(cornerRadius: cornerR, style: .continuous)
-                        .stroke(tint.opacity(0.2), lineWidth: 0.75) // Theme-colored bezel
-                }
 
             // ── Window rectangle ──────────────────────────────
             GeometryReader { geo in
@@ -87,6 +130,14 @@ struct WindowPreviewIcon: View {
             minWidth: displayW, idealWidth: displayW, maxWidth: .infinity,
             minHeight: displayH, idealHeight: displayH, maxHeight: .infinity
         )
+        .clipShape(RoundedRectangle(cornerRadius: cornerR, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: cornerR, style: .continuous)
+                .stroke(Color.black, lineWidth: 1.0)
+        }
+        .overlay(alignment: .top) {
+            DisplayNotchOverlay()
+        }
     }
 }
 
@@ -144,10 +195,6 @@ struct FullScreenPreviewIcon: View {
                 // Screen bezel — fully filled with green tint
                 RoundedRectangle(cornerRadius: r, style: .continuous)
                     .fill(tint.opacity(0.18))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: r, style: .continuous)
-                            .stroke(tint.opacity(0.7), lineWidth: 0.75)
-                    }
 
                 // Centered macOS native full-screen glyph
                 MacOSFullScreenGlyph()
@@ -155,6 +202,13 @@ struct FullScreenPreviewIcon: View {
                     .frame(width: glyphSize, height: glyphSize)
             }
             .frame(width: actualW, height: actualH)
+            .overlay {
+                RoundedRectangle(cornerRadius: r, style: .continuous)
+                    .stroke(Color.black, lineWidth: 1.0)
+            }
+            .overlay(alignment: .top) {
+                DisplayNotchOverlay()
+            }
         }
         .frame(minWidth: 24, idealWidth: displayW, maxWidth: 82, minHeight: 16, idealHeight: displayH, maxHeight: 52)
     }
@@ -453,6 +507,16 @@ extension View {
     func mainWindowSymbolHoverRegion() -> some View {
         modifier(MainWindowIconHoverRegionModifier())
     }
+
+    /// Shares an existing row hover state with descendant main-window symbols
+    /// without installing a second, overlapping hover tracking area.
+    func mainWindowSymbolHoverRegion(isHovered: Bool) -> some View {
+        contentShape(Rectangle())
+            .environment(
+                \.mainWindowIconHoverRegion,
+                MainWindowIconHoverRegion(isDefined: true, isHovered: isHovered)
+            )
+    }
 }
 
 /// Applies a semantic native SF Symbol effect to an icon in the main window.
@@ -663,7 +727,7 @@ struct LayoutPreviewView: View {
     var triggeringBundleIDs: Set<String> = []
     var triggeringAppNames: Set<String> = []
     /// The capture indicator type when shown inside AutoSavePreviewCardView.
-    /// `.history` = run full animation for all windows even under minimal animations.
+    /// `.history` / `.unchanged` = run the full layout preview without highlighting changes.
     /// `.addedWindows` / `.sameWindowCount` = show only triggering windows under minimal animations.
     var captureIndicator: AutoLayoutCaptureIndicator? = nil
     var revealTrigger: UUID? = nil
@@ -691,15 +755,16 @@ struct LayoutPreviewView: View {
         switch indicator {
         case .addedWindows, .sameWindowCount:
             return true
-        case .history, .displayConnected, .displayDisconnected:
+        case .history, .unchanged, .displayConnected, .displayDisconnected:
             return false
         }
     }
 
     private var effectiveMinimalVisualAnimations: Bool {
-        // History and Display Connection/Disconnection captures always use the full animation, even when the
-        // global reduced-animations setting is ON.
+        // Baseline, unchanged, and display event captures use the full animation, even when
+        // the global reduced-animations setting is ON.
         if case .history = captureIndicator { return false }
+        if case .unchanged = captureIndicator { return false }
         if case .displayConnected = captureIndicator { return false }
         if case .displayDisconnected = captureIndicator { return false }
         return isMinimalVisualAnimations ?? minimalVisualAnimationsEnabled
@@ -883,7 +948,7 @@ struct LayoutPreviewView: View {
             return
         }
 
-        // Full animations mode (e.g. .history captures or normal motion): sequentially reveal and pop all windows
+        // Full animations mode (e.g. baseline / unchanged captures or normal motion): sequentially reveal all windows
         windowRevealTask = Task { @MainActor in
             await Task.yield()
 
@@ -1029,21 +1094,22 @@ struct LayoutPreviewView: View {
             RoundedRectangle(cornerRadius: cornerR, style: .continuous)
                 .fill(Color(red: 0.04, green: 0.07, blue: 0.18).opacity(0.85))
             
-            // Inner glow / bezel detail
-            RoundedRectangle(cornerRadius: cornerR, style: .continuous)
-                .stroke(
-                    LinearGradient(
-                        colors: [Color.white.opacity(0.38), Color.white.opacity(0.12), Color.white.opacity(0.22)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    lineWidth: 1.2
-                )
+            if !isMenubarThumbnail {
+                RoundedRectangle(cornerRadius: cornerR, style: .continuous)
+                    .stroke(
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.38), Color.white.opacity(0.12), Color.white.opacity(0.22)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 1.2
+                    )
+            }
         }
         .frame(width: w, height: h)
         .position(x: x + w/2, y: y + h/2)
     }
-    
+
     private func classicWindowView(
         record: WindowRecord,
         boundingBox: CGRect,
@@ -1141,8 +1207,8 @@ struct LayoutPreviewView: View {
                 }
                 .shadow(color: isHighlighted ? baseTint.opacity(0.5) : Color.black.opacity(0.35), radius: isHighlighted ? 6 : 2.5, x: 0, y: 1)
             
-            // Centered macOS native full-screen glyph in the middle of the window dimensions
-            if isFullScreen {
+            // Centered macOS native full-screen glyph only when not covered by other windows
+            if isFullScreen && (snapshot.previewRecords.count <= 1 || isHighlighted) {
                 let glyphSize = min(max(min(w, h) * 0.26, 9), min(w - 2, h - 2), 30)
                 MacOSFullScreenGlyph()
                     .fill(Color.green.opacity(0.85))
@@ -1448,7 +1514,6 @@ struct LayoutPreviewView: View {
         .padding(16)
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .liquidGlass(cornerRadius: 16, style: .card)
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay {
             PreviewCursorTracker { position in
                 guard controlActiveState == .key else { return }
@@ -1840,8 +1905,8 @@ private struct WindowPreviewTileView: View {
                         y: is3D ? (CGFloat(rank) * 2.2 - peelLift * 0.25) : 0
                     )
                 
-                // Centered macOS native full-screen glyph in the middle of the window dimensions
-                if isFullScreen {
+                // Centered macOS native full-screen glyph only when not covered by other windows
+                if isFullScreen && (snapshot.previewRecords.count <= 1 || isSelected || isFocused) {
                     let glyphSize = min(max(min(w, h) * 0.26, 9), min(w - 2, h - 2), 30)
                     MacOSFullScreenGlyph()
                         .fill(Color.green.opacity(0.85))
@@ -1972,6 +2037,7 @@ struct ScreenLayoutThumbnail: View {
     var isHighlighted: Bool = false
     var badgeStatus: BadgeStatus? = nil
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.liquidGlassEnabled) private var liquidGlassEnabled
     @AppStorage("appLanguage") private var appLanguage: AppLanguage = .auto
 
     /// Fixed canvas size for the thumbnail area
@@ -2023,6 +2089,7 @@ struct ScreenLayoutThumbnail: View {
                     let y = CGFloat(Int(bb.maxY) - (d.originY + d.height)) * scale + offsetY
                     let w = max(6, CGFloat(d.width)  * scale)
                     let h = max(4, CGFloat(d.height) * scale)
+                    let screenShape = RoundedRectangle(cornerRadius: 2, style: .continuous)
 
                     let screenFill = active
                         ? (tint == .black ? neutralColor.opacity(0.35) : tint.opacity(0.45))
@@ -2031,14 +2098,16 @@ struct ScreenLayoutThumbnail: View {
                         ? (tint == .black ? neutralColor : tint)
                         : neutralColor.opacity(0.68)
 
-                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                    screenShape
                         .fill(screenFill)
                         .overlay {
-                            RoundedRectangle(cornerRadius: 2, style: .continuous)
-                                .stroke(screenStroke, lineWidth: active ? 1.5 : 1.0)
+                            screenShape.stroke(Color.black, lineWidth: 0.75)
                         }
                         .shadow(color: active ? screenStroke.opacity(0.70) : neutralColor.opacity(0.35), radius: active ? 3.0 : 1.5, x: 0, y: 1)
                         .frame(width: w, height: h)
+                        .overlay(alignment: .top) {
+                            DisplayNotchOverlay()
+                        }
                         .offset(x: x, y: y)
                 }
 
@@ -2056,17 +2125,26 @@ struct ScreenLayoutThumbnail: View {
 
     private func statusBadge(for status: BadgeStatus) -> some View {
         let label = status.localizedTitle(for: appLanguage)
-        return Text(label)
-        .font(.system(size: 7.25, weight: .semibold, design: .rounded))
-        .lineLimit(1)
-        .minimumScaleFactor(0.7)
-        .foregroundStyle(.primary)
-        .padding(.horizontal, 3)
-        .padding(.vertical, 1.5)
-        .background(.regularMaterial, in: Capsule())
-        .overlay {
-            Capsule()
-                .strokeBorder(tint.opacity(0.55), lineWidth: 0.5)
+        let badgeContent = Text(label)
+            .font(.system(size: 7.25, weight: .semibold, design: .rounded))
+            .lineLimit(1)
+            .minimumScaleFactor(0.7)
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 3)
+            .padding(.vertical, 1.5)
+
+        return Group {
+            if #available(macOS 26.0, *), liquidGlassEnabled {
+                badgeContent
+                    .glassEffect(.regular.tint(tint.opacity(0.18)), in: Capsule())
+            } else {
+                badgeContent
+                    .background(.regularMaterial, in: Capsule())
+                    .overlay {
+                        Capsule()
+                            .strokeBorder(tint.opacity(0.55), lineWidth: 0.5)
+                    }
+            }
         }
         .shadow(color: .black.opacity(0.16), radius: 1, x: 0, y: 0.5)
         .accessibilityElement(children: .ignore)
@@ -2345,10 +2423,12 @@ struct MenuWindowListView: View {
     @EnvironmentObject var manager: WindowManager
     @AppStorage("themeColor") private var themeColor: ThemeColor = .default
     @AppStorage("appLanguage") private var appLanguage: AppLanguage = .auto
-    @AppStorage("minimalVisualAnimations") private var minimalVisualAnimations: Bool = true
+    @AppStorage("liquidGlassEnabled") private var visualEffectsEnabled: Bool = true
     @Environment(\.colorScheme) private var colorScheme
     @State private var hoveredRecordID: UUID? = nil
     @State private var isAppeared = false
+
+    private var minimalVisualAnimations: Bool { !visualEffectsEnabled }
 
     // Opacities that need boosting in light mode
     private var badgeBgOpacity: Double { colorScheme == .dark ? 0.1 : 0.18 }
@@ -2545,18 +2625,24 @@ struct AutoSavePreviewCardView: View {
     var indicator: AutoLayoutCaptureIndicator = .sameWindowCount
     let activityApps: [AutoLayoutCaptureAppIcon]
     var triggeringRecordIDs: Set<UUID> = []
+    var headerTitle: String? = nil
+    var expandsToMenuWidth: Bool = false
     let tint: Color
     let language: AppLanguage
     let onRestore: () -> Void
-    @AppStorage("minimalVisualAnimations") private var minimalVisualAnimations: Bool = true
+    @AppStorage("liquidGlassEnabled") private var visualEffectsEnabled: Bool = true
+
+    private var minimalVisualAnimations: Bool { !visualEffectsEnabled }
 
     private var triggeringBundleIDs: Set<String> {
-        guard indicator != .history && indicator != .displayConnected && indicator != .displayDisconnected else { return [] }
+        guard indicator != .history && indicator != .unchanged
+                && indicator != .displayConnected && indicator != .displayDisconnected else { return [] }
         return Set(activityApps.map(\.bundleID).filter { !$0.isEmpty })
     }
 
     private var triggeringAppNames: Set<String> {
-        guard indicator != .history && indicator != .displayConnected && indicator != .displayDisconnected else { return [] }
+        guard indicator != .history && indicator != .unchanged
+                && indicator != .displayConnected && indicator != .displayDisconnected else { return [] }
         return Set(activityApps.compactMap(\.appName).filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
     }
 
@@ -2575,9 +2661,11 @@ struct AutoSavePreviewCardView: View {
                                 ? AnyShapeStyle(.secondary)
                                 : AnyShapeStyle(tint)
                         )
-                    Text("Restore this layout".localized(language))
+                    Text(headerTitle ?? "Restore this layout".localized(language))
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
 
                     Spacer(minLength: 8)
 
@@ -2634,6 +2722,7 @@ struct AutoSavePreviewCardView: View {
                     Text(snapshot.previewRecords.count == 1 ? "1 window".localized(language) : "\(snapshot.previewRecords.count) \("windows".localized(language))")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
+                        .fixedSize()
                 }
                 .padding(.horizontal, 4)
                 .contentShape(Rectangle())
@@ -2659,7 +2748,12 @@ struct AutoSavePreviewCardView: View {
                 .allowsHitTesting(false)
         }
         .padding(8)
-        .frame(width: menuWidth, height: 210)
+        .frame(
+            minWidth: menuWidth,
+            maxWidth: expandsToMenuWidth ? .infinity : menuWidth,
+            minHeight: 210,
+            maxHeight: 210
+        )
         .environment(\.minimalVisualAnimationsEnabled, minimalVisualAnimations)
     }
 }

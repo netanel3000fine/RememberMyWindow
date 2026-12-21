@@ -186,10 +186,10 @@ final class UpdateManager: NSObject, ObservableObject, NSWindowDelegate {
                 self.recordAvailableUpdate(release)
 
                 guard let release, AppVersion(release.version) > AppVersion(self.currentVersion) else {
+                    self.dismissCheckingWindow()
                     if manualResultRequested {
                         self.showUpToDateAlert()
                     }
-                    self.dismissCheckingWindow()
                     return
                 }
 
@@ -207,10 +207,10 @@ final class UpdateManager: NSObject, ObservableObject, NSWindowDelegate {
                 guard self.activeCheckID == checkID else { return }
                 self.defaults.set(Date(), forKey: self.lastCheckDateKey)
                 guard let manualResultRequested = self.finishCheck(checkID: checkID) else { return }
+                self.dismissCheckingWindow()
                 if manualResultRequested {
                     self.showErrorAlert(error)
                 }
-                self.dismissCheckingWindow()
             }
         }
     }

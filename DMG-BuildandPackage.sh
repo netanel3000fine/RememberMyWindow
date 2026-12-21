@@ -109,6 +109,7 @@ echo "  - Copying icon..."
 [ -f "WindowLayout/AppIcon.png"  ] && cp "WindowLayout/AppIcon.png"  "${RESOURCES_DIR}/AppIcon.png"
 [ -f "WindowLayout/VorssaintAppIcon.png" ] && cp "WindowLayout/VorssaintAppIcon.png" "${RESOURCES_DIR}/VorssaintAppIcon.png"
 [ -f "WindowLayout/MenuDropdownPreview.png" ] && cp "WindowLayout/MenuDropdownPreview.png" "${RESOURCES_DIR}/MenuDropdownPreview.png"
+[ -f "WindowLayout/LatestCaptureMenuPreview.png" ] && cp "WindowLayout/LatestCaptureMenuPreview.png" "${RESOURCES_DIR}/LatestCaptureMenuPreview.png"
 
 echo "  - Copying localizations..."
 [ -d "WindowLayout/he.lproj" ] && cp -R "WindowLayout/he.lproj" "${RESOURCES_DIR}/"

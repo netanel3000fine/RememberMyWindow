@@ -142,6 +142,9 @@ fi
 if [ -f "WindowLayout/MenuDropdownPreview.png" ]; then
     cp "WindowLayout/MenuDropdownPreview.png" "${RESOURCES_DIR}/MenuDropdownPreview.png"
 fi
+if [ -f "WindowLayout/LatestCaptureMenuPreview.png" ]; then
+    cp "WindowLayout/LatestCaptureMenuPreview.png" "${RESOURCES_DIR}/LatestCaptureMenuPreview.png"
+fi
 
 echo "Copying bundled wallpapers..."
 if [ -f "WindowLayout/DesktopWallpaper.jpg" ]; then
